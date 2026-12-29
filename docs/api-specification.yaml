@@ -183,20 +183,44 @@ paths:
       tags: [Transcripts]
       summary: Get transcript
       description: |
-        Retrieve the transcript for a completed job.
+        Retrieve the full transcript or a time window from a completed job.
+        Times are in seconds from the start of the recording. A window must
+        satisfy `0 <= from < to <= recording duration`. A word overlaps the
+        window if it starts before `to` and ends after `from`. Timestamps
+        stay relative to the recording. Untimed punctuation follows its word.
+        A window containing only silence returns an empty list of monologues.
+        If the job has no recorded duration, the last element end time sets
+        the upper bound.
 
-        Use the Accept header to specify output format:
-        - `application/vnd.rev.transcript.v1.0+json` - Structured JSON (default)
-        - `text/plain` - Plain text
+        The Accept header selects the output format. Both JSON formats include
+        a `source` object. Plain text ends with the job ID, window and first
+        eight hex digits of the transcript hash.
       operationId: getTranscript
       parameters:
         - $ref: '#/components/parameters/JobId'
+        - name: from
+          in: query
+          description: Start time in seconds, inclusive. Defaults to the start of the recording.
+          schema:
+            type: number
+            format: double
+            minimum: 0
+            default: 0
+        - name: to
+          in: query
+          description: End time in seconds, exclusive. Defaults to the end of the recording.
+          schema:
+            type: number
+            format: double
+            minimum: 0
+            exclusiveMinimum: true
         - name: Accept
           in: header
           schema:
             type: string
             enum:
               - application/vnd.rev.transcript.v1.0+json
+              - application/json
               - text/plain
             default: application/vnd.rev.transcript.v1.0+json
       responses:
@@ -206,9 +230,17 @@ paths:
             application/vnd.rev.transcript.v1.0+json:
               schema:
                 $ref: '#/components/schemas/Transcript'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transcript'
             text/plain:
               schema:
                 type: string
+              example: |
+                Speaker 0: Meeting adjourned.
+                [source: job_abc, 00:12:03-00:13:10, sha256 5215d4e6...]
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -514,12 +546,43 @@ components:
 
     Transcript:
       type: object
-      required: [monologues]
+      required: [monologues, source]
       properties:
         monologues:
           type: array
           items:
             $ref: '#/components/schemas/Monologue'
+        source:
+          $ref: '#/components/schemas/TranscriptSource'
+
+    TranscriptSource:
+      type: object
+      required: [job_id, window, transcript_sha256, version]
+      properties:
+        job_id:
+          type: string
+          example: job_abc
+        window:
+          type: object
+          description: Requested bounds in seconds, with omitted bounds filled in.
+          required: [from, to]
+          properties:
+            from:
+              type: number
+              format: double
+              example: 723
+            to:
+              type: number
+              format: double
+              example: 790
+        transcript_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the exact bytes of the full stored transcript.json, including whitespace.
+        version:
+          type: string
+          enum: [original, redacted]
+          description: The stored version used for this response. Currently always original.
 
     Monologue:
       type: object

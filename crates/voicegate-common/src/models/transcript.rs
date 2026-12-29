@@ -86,6 +86,31 @@ impl Transcript {
         self
     }
 
+    /// Keep elements overlapping [from, to) without clipping their timestamps.
+    pub fn retain_window(&mut self, from: f64, to: f64) {
+        self.monologues.retain_mut(|monologue| {
+            // The ASR engines emit spaces and punctuation without timestamps.
+            // Keep them with the preceding word, trimming a dangling separator.
+            let mut keep = false;
+            monologue.elements.retain(|element| {
+                match (element.ts, element.end_ts) {
+                    (Some(start), Some(end)) => keep = start < to && end > from,
+                    (None, None) if element.element_type == ElementType::Punct => {}
+                    _ => keep = false,
+                }
+                keep
+            });
+            while monologue
+                .elements
+                .last()
+                .is_some_and(|e| e.element_type == ElementType::Punct && e.value.trim().is_empty())
+            {
+                monologue.elements.pop();
+            }
+            !monologue.elements.is_empty()
+        });
+    }
+
     /// Convert transcript to plain text
     pub fn to_plain_text(&self) -> String {
         let mut result = String::new();

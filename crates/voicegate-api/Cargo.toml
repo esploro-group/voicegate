@@ -36,6 +36,7 @@ sled.workspace = true
 
 # Auth
 jsonwebtoken.workspace = true
+sha2.workspace = true
 
 # ASR (for streaming)
 whisper-rs.workspace = true

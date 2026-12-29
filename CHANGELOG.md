@@ -9,6 +9,8 @@ versions may contain breaking changes.
 
 ### Added
 
+- `GET /jobs/{id}/transcript` accepts optional `from` and `to` times in seconds.
+  JSON and plain text include a source reference to the full stored transcript.
 - tinyasr is the default ASR engine: CPU-only INT4 models, 75 languages, tinylid
   language detection. Whisper moves behind the `voicegate-worker` cargo feature
   `whisper`. Config: `[asr] engine`, `[asr.tinyasr]`, `VOICEGATE_ASR_ENGINE`,

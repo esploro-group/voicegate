@@ -1,14 +1,29 @@
 //! Transcript handlers
 
+use bytes::Bytes;
+
 use crate::state::AppState;
 use voicegate_common::{JobMetadata, JobStatus, Transcript, VoicegateError};
+
+/// Keep the exact object bytes for source references, including JSON whitespace.
+pub struct StoredTranscript {
+    pub bytes: Bytes,
+    pub duration_seconds: Option<f64>,
+}
+
+impl StoredTranscript {
+    pub fn parse(&self) -> Result<Transcript, VoicegateError> {
+        serde_json::from_slice(&self.bytes)
+            .map_err(|e| VoicegateError::Internal(format!("Failed to parse transcript: {e}")))
+    }
+}
 
 /// Get transcript for a completed job
 pub async fn get_transcript(
     state: &AppState,
     tenant_id: &str,
     job_id: &str,
-) -> Result<Transcript, VoicegateError> {
+) -> Result<StoredTranscript, VoicegateError> {
     // Get job metadata to verify ownership and status
     let metadata_key = format!("jobs/{}/metadata.json", job_id);
     let metadata = get_job_metadata(state, &metadata_key).await?;
@@ -53,12 +68,10 @@ pub async fn get_transcript(
                 VoicegateError::Storage(format!("Failed to read transcript: {}", e))
             })?;
 
-            let transcript: Transcript =
-                serde_json::from_slice(&body.into_bytes()).map_err(|e| {
-                    VoicegateError::Internal(format!("Failed to parse transcript: {}", e))
-                })?;
-
-            Ok(transcript)
+            Ok(StoredTranscript {
+                bytes: body.into_bytes(),
+                duration_seconds: metadata.job.duration_seconds,
+            })
         }
     }
 }
