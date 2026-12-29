@@ -192,9 +192,10 @@ paths:
         If the job has no recorded duration, the last element end time sets
         the upper bound.
 
-        The Accept header selects the output format. Both JSON formats include
-        a `source` object. Plain text ends with the job ID, window and first
-        eight hex digits of the transcript hash.
+        The Accept header selects the output format. Voicegate always includes
+        a `source` object in both JSON formats. Plain text includes a final
+        source line only when `from` or `to` is supplied. This line gives the
+        job ID, window and first eight hex digits of the transcript hash.
       operationId: getTranscript
       parameters:
         - $ref: '#/components/parameters/JobId'
@@ -546,7 +547,7 @@ components:
 
     Transcript:
       type: object
-      required: [monologues, source]
+      required: [monologues]
       properties:
         monologues:
           type: array

@@ -107,6 +107,16 @@ fn transcript_response(
     accept: &str,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
     let mut transcript = stored.parse().map_err(transcript_error)?;
+    let plain_text = accept.contains(content_types::PLAIN_TEXT);
+    let windowed = query.from.is_some() || query.to.is_some();
+    if plain_text && !windowed {
+        return Ok((
+            [(header::CONTENT_TYPE, content_types::PLAIN_TEXT)],
+            transcript.to_plain_text(),
+        )
+            .into_response());
+    }
+
     // Prefer the recording duration, which includes any trailing silence.
     let duration = stored.duration_seconds.unwrap_or_else(|| {
         transcript
@@ -118,7 +128,7 @@ fn transcript_response(
     });
     let from = query.from.unwrap_or(0.0);
     let to = query.to.unwrap_or(duration);
-    if query.from.is_some() || query.to.is_some() {
+    if windowed {
         if !(0.0 <= from && from < to && to <= duration) {
             return Err(invalid_window());
         }
@@ -133,7 +143,7 @@ fn transcript_response(
         version: "original",
     };
 
-    if accept.contains("text/plain") {
+    if plain_text {
         let mut text = transcript.to_plain_text();
         if !text.is_empty() {
             text.push('\n');
@@ -303,6 +313,14 @@ mod transcript_excerpt {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.starts_with("Speaker 1: After\n[source: job_abc, 00:00:03.500-00:00:04, "));
+    }
+
+    #[tokio::test]
+    async fn full_plain_text_has_no_source_line() {
+        assert_eq!(
+            body("", "text/plain").await,
+            "Speaker 0: Before\n\nSpeaker 1: First second. After"
+        );
     }
 
     #[tokio::test]
