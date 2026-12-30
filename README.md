@@ -146,7 +146,8 @@ flowchart LR
 | [`voicegate-control`](crates/voicegate-control/) | Control plane: tenants, API keys, job routing, usage records |
 | [`voicegate-worker`](crates/voicegate-worker/) | Audio pipeline, ASR (tinyasr by default, Whisper as an option), NLP and post-processing |
 | [`voicegate-common`](crates/voicegate-common/) | Shared types and configuration |
-| [`voicegate-cli`](crates/voicegate-cli/) | Command-line client |
+| [`voicegate-client`](crates/voicegate-client/) | Rust client library for the REST API, for the CLI and deskcore's desktop apps |
+| [`voicegate-cli`](crates/voicegate-cli/) | Command-line client, built on `voicegate-client` |
 
 Internals: [docs/architecture.md](docs/architecture.md). The plan for capture, storage, the
 ledger and retention: [docs/PLAN.md](docs/PLAN.md).

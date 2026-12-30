@@ -6,8 +6,8 @@ use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::TranscribeCommands;
-use crate::client::{TranscribeOptions, VoicegateClient};
 use crate::output::{OutputFormat, format_job, print_error, print_info, print_success};
+use voicegate_client::{TranscribeOptions, VoicegateClient};
 
 pub async fn run(
     command: TranscribeCommands,

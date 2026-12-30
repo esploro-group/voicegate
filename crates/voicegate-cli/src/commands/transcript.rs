@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 
-use crate::client::VoicegateClient;
 use crate::output::{OutputFormat, print_success};
+use voicegate_client::VoicegateClient;
 
 pub async fn run(
     job_id: &str,

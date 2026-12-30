@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/voicegate-common",
+    "crates/voicegate-client",
     "crates/voicegate-api",
     "crates/voicegate-worker",
     "crates/voicegate-control",

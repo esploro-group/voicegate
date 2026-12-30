@@ -4,8 +4,8 @@ use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::JobCommands;
-use crate::client::VoicegateClient;
 use crate::output::{OutputFormat, format_job, format_job_list, print_error, print_success};
+use voicegate_client::VoicegateClient;
 
 pub async fn run(
     command: JobCommands,

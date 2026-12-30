@@ -5622,13 +5622,25 @@ dependencies = [
  "colored",
  "dirs",
  "indicatif",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "uuid",
+ "voicegate-client",
+ "voicegate-common",
+]
+
+[[package]]
+name = "voicegate-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
- "toml",
- "uuid",
  "voicegate-common",
 ]
 

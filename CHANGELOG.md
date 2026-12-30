@@ -13,6 +13,9 @@ versions may contain breaking changes.
 
 - **voicegate-mcp**: read-only MCP tools (list_jobs, get_job, get_transcript) for agents, documented to run behind mpl-proxy (#36)
 
+- **voicegate-client**: the REST client moves out of `voicegate-cli` into a library crate,
+  so deskcore's desktop apps can depend on it instead of writing the HTTP calls again (#38).
+
 - Synthetic call transcript examples with per-record labels and a deterministic Python exporter for RegLLM (#35).
 
 - `GET /jobs/{id}/transcript` accepts optional `from` and `to` times in seconds.

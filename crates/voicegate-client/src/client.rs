@@ -1,4 +1,4 @@
-//! HTTP client for Voicegate API
+//! HTTP client for the Voicegate API.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
