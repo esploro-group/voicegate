@@ -11,6 +11,8 @@ use sled::Db;
 
 use crate::asr::{AsrEngine, build_engine};
 use crate::audio::AudioProcessor;
+#[cfg(feature = "nlp")]
+use crate::nlp::{NlpEngine, NlpEngineConfig, NlpProcessorConfig, TranscriptNlpProcessor};
 use crate::postprocess::{PostProcessConfig, TranscriptPostProcessor};
 use voicegate_common::{AppConfig, ControlPlaneClient, JobMetadata, VocabularyMetadata};
 
@@ -32,6 +34,9 @@ pub struct Worker {
     cache: Arc<Db>,
     asr: Box<dyn AsrEngine>,
     audio_processor: AudioProcessor,
+    /// Shared by all jobs; `None` if it could not be loaded at startup
+    #[cfg(feature = "nlp")]
+    nlp: Option<Arc<NlpEngine>>,
     control: ControlPlaneClient,
     running: AtomicBool,
 }
@@ -49,6 +54,11 @@ impl Worker {
             "ASR engine ready: {}",
             asr.model_info()
         );
+
+        // Initialize the NLP engine. NLP is an optional extra on a job, so transcription
+        // carries on without it.
+        #[cfg(feature = "nlp")]
+        let nlp = load_nlp_engine(&NlpEngineConfig::default());
 
         // Initialize S3 client
         let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
@@ -78,6 +88,8 @@ impl Worker {
             cache,
             asr,
             audio_processor,
+            #[cfg(feature = "nlp")]
+            nlp,
             control,
             running: AtomicBool::new(true),
         })
@@ -219,16 +231,17 @@ impl Worker {
         // Run NLP analysis if enabled
         #[cfg(feature = "nlp")]
         if metadata.config.has_nlp_enabled() {
-            use crate::nlp::{NlpProcessorConfig, TranscriptNlpProcessor};
+            let nlp_results = self.nlp.as_ref().map(|engine| {
+                let nlp_config = NlpProcessorConfig::from(&metadata.config);
+                let processor = TranscriptNlpProcessor::new(engine.clone(), &nlp_config);
+                // CPU-bound, like transcription
+                tokio::task::block_in_place(|| processor.process(&transcript, job_id))
+            });
+            if nlp_results.is_none() {
+                tracing::warn!(job_id = %job_id, "NLP requested but unavailable, skipping");
+            }
 
-            let nlp_config = NlpProcessorConfig::from(&metadata.config);
-
-            // Note: For production, the NLP engine should be initialized once
-            // and shared across jobs. For now we create a stub processor.
-            let processor = TranscriptNlpProcessor::new(&nlp_config);
-            let nlp_results = processor.process(&transcript, job_id);
-
-            if nlp_results.has_results() {
+            if let Some(nlp_results) = nlp_results.filter(|results| results.has_results()) {
                 // Store NLP results in S3
                 let nlp_key = format!("jobs/{}/nlp.json", job_id);
                 let nlp_json = serde_json::to_string(&nlp_results)?;
@@ -411,5 +424,17 @@ impl Worker {
     /// Graceful shutdown
     pub async fn shutdown(&self) {
         self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Load the NLP engine, or log why it is unavailable.
+#[cfg(feature = "nlp")]
+fn load_nlp_engine(config: &NlpEngineConfig) -> Option<Arc<NlpEngine>> {
+    match NlpEngine::new(config) {
+        Ok(engine) => Some(Arc::new(engine)),
+        Err(e) => {
+            tracing::warn!(error = %e, "NLP engine unavailable, jobs will skip NLP analysis");
+            None
+        }
     }
 }

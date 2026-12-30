@@ -4,12 +4,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use ndarray::Array2;
-use ort::{Environment, Session, SessionBuilder};
+use ndarray::{Array2, Ix3};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::TensorRef;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::engine::{load_session, lock_session};
 use super::tokenizer::TokenizerWrapper;
 use voicegate_common::{Keyword, Topic, TopicResult};
 
@@ -21,14 +24,14 @@ const TOP_K_KEYWORDS: usize = 10;
 
 /// Topic extractor using sentence embeddings
 pub struct TopicExtractor {
-    session: Session,
+    session: Mutex<Session>,
     tokenizer: TokenizerWrapper,
 }
 
 impl TopicExtractor {
     /// Create a new topic extractor
     pub fn new(
-        environment: &Arc<Environment>,
+        environment: &Environment,
         model_path: &Path,
         num_threads: usize,
     ) -> anyhow::Result<Self> {
@@ -41,9 +44,7 @@ impl TopicExtractor {
             ));
         }
 
-        let session = SessionBuilder::new(environment)?
-            .with_intra_threads(num_threads)?
-            .with_model_from_file(&model_file)?;
+        let session = load_session(environment, &model_file, num_threads)?;
 
         let tokenizer = TokenizerWrapper::from_file(model_path, MAX_SEQ_LENGTH)?;
 
@@ -97,19 +98,18 @@ impl TopicExtractor {
             encoding.attention_mask.clone(),
         )?;
 
-        let outputs = self.session.run(ort::inputs![
-            "input_ids" => input_ids.view(),
-            "attention_mask" => attention_mask.view(),
-        ]?)?;
+        let mut session = lock_session(&self.session)?;
+        let outputs = session.run(ort::inputs![
+            "input_ids" => TensorRef::from_array_view(&input_ids)?,
+            "attention_mask" => TensorRef::from_array_view(&attention_mask)?,
+        ])?;
 
         // Get sentence embedding (mean pooling over token embeddings)
-        let embeddings = outputs[0].try_extract_tensor::<f32>()?;
-        let embeddings_view = embeddings.view();
-
         // Shape: [1, seq_len, hidden_size]
-        let shape = embeddings_view.shape();
-        let seq_len = shape[1];
-        let hidden_size = shape[2];
+        let embeddings = outputs[0]
+            .try_extract_array::<f32>()?
+            .into_dimensionality::<Ix3>()?;
+        let (_, seq_len, hidden_size) = embeddings.dim();
 
         // Mean pooling with attention mask
         let mut pooled = vec![0.0f32; hidden_size];
@@ -118,7 +118,7 @@ impl TopicExtractor {
         for i in 0..seq_len {
             let mask = encoding.attention_mask[i] as f32;
             for j in 0..hidden_size {
-                pooled[j] += embeddings_view[[0, i, j]] * mask;
+                pooled[j] += embeddings[[0, i, j]] * mask;
             }
             count += mask;
         }

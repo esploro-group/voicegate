@@ -67,6 +67,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Compile only: `load-dynamic` needs no ONNX Runtime library at build time,
+      # and no models are downloaded.
+      - name: Check worker nlp feature
+        run: cargo check -p voicegate-worker --features nlp --locked
+
       - name: Build
         run: cargo build --workspace --locked
 

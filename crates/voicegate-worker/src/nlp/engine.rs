@@ -2,10 +2,12 @@
 //!
 //! Manages ONNX Runtime sessions for NLP models.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
-use ort::{Environment, Session, SessionBuilder};
+use ort::environment::Environment;
+use ort::session::Session;
 
 use super::ner::NerExtractor;
 use super::sentiment::SentimentAnalyzer;
@@ -32,8 +34,10 @@ impl Default for NlpEngineConfig {
 }
 
 /// Central NLP engine managing all ONNX models
+///
+/// `ort` allows one environment per process, so build this once and share it
+/// through an `Arc`. Each session keeps the environment alive.
 pub struct NlpEngine {
-    environment: Arc<Environment>,
     sentiment: SentimentAnalyzer,
     ner: NerExtractor,
     topics: TopicExtractor,
@@ -42,9 +46,16 @@ pub struct NlpEngine {
 
 impl NlpEngine {
     /// Create a new NLP engine
+    ///
+    /// Fails if the ONNX Runtime library or any of the models can't be loaded.
     pub fn new(config: &NlpEngineConfig) -> anyhow::Result<Self> {
-        // Create ONNX Runtime environment
-        let environment = Arc::new(Environment::builder().with_name("voicegate_nlp").build()?);
+        // Create ONNX Runtime environment. `ort::init` panics when the library is
+        // missing; `ort::init_from` returns an error.
+        let environment = ort::init_from(onnxruntime_library())?
+            .with_name("voicegate_nlp")
+            // On by default in `ort`; nothing may be reported outside the deployment.
+            .with_telemetry(false)
+            .build()?;
 
         let model_dir = Path::new(&config.model_dir);
 
@@ -75,7 +86,6 @@ impl NlpEngine {
         );
 
         Ok(Self {
-            environment,
             sentiment,
             ner,
             topics,
@@ -101,5 +111,58 @@ impl NlpEngine {
     /// Get summarizer
     pub fn summarizer(&self) -> &Summarizer {
         &self.summarizer
+    }
+}
+
+/// ONNX Runtime library to load: `ORT_DYLIB_PATH`, or the platform's default name
+/// (the same lookup `ort` does itself).
+fn onnxruntime_library() -> PathBuf {
+    std::env::var_os("ORT_DYLIB_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| format!("{DLL_PREFIX}onnxruntime{DLL_SUFFIX}").into())
+}
+
+/// Load an ONNX model.
+///
+/// `Session::run` takes `&mut self`, so the session sits behind a mutex to let the
+/// engine be shared between jobs.
+pub(super) fn load_session(
+    environment: &Environment,
+    model_file: &Path,
+    num_threads: usize,
+) -> ort::Result<Mutex<Session>> {
+    let session = Session::builder(environment)?
+        .with_intra_threads(num_threads)?
+        .commit_from_file(model_file)?;
+    Ok(Mutex::new(session))
+}
+
+/// Lock a session for one inference. Its outputs borrow from the returned guard.
+pub(super) fn lock_session(session: &Mutex<Session>) -> anyhow::Result<MutexGuard<'_, Session>> {
+    session
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ONNX session unavailable: an earlier inference panicked"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_can_be_shared_between_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NlpEngine>();
+    }
+
+    /// Neither a missing ONNX Runtime library nor missing models may panic.
+    #[test]
+    fn missing_library_or_models_is_an_error() {
+        let model_dir = std::env::temp_dir().join(format!("vg-no-nlp-{}", std::process::id()));
+        let config = NlpEngineConfig {
+            model_dir: model_dir.display().to_string(),
+            ..Default::default()
+        };
+        assert!(NlpEngine::new(&config).is_err());
     }
 }

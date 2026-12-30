@@ -88,6 +88,7 @@ versions may contain breaking changes.
   `get_transcript_srt` / `get_transcript_vtt`, the real streaming client and
   error fields. Before, the page imported `JobOptions` and called
   `get_captions`, which do not exist (#9).
+- The worker's optional nlp feature compiles again and is checked in CI (#47).
 
 ### Removed
 

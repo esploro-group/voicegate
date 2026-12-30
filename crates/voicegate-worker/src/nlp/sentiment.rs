@@ -3,11 +3,14 @@
 //! Uses DistilBERT fine-tuned on SST-2 for sentiment classification.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use ndarray::{Array1, Array2, ArrayViewD};
-use ort::{Environment, Session, SessionBuilder, Value};
+use ndarray::{Array2, ArrayViewD};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::TensorRef;
 
+use super::engine::{load_session, lock_session};
 use super::tokenizer::TokenizerWrapper;
 use voicegate_common::{SentimentLabel, SentimentResult};
 
@@ -16,14 +19,14 @@ const MAX_SEQ_LENGTH: usize = 512;
 
 /// Sentiment analyzer using ONNX model
 pub struct SentimentAnalyzer {
-    session: Session,
+    session: Mutex<Session>,
     tokenizer: TokenizerWrapper,
 }
 
 impl SentimentAnalyzer {
     /// Create a new sentiment analyzer
     pub fn new(
-        environment: &Arc<Environment>,
+        environment: &Environment,
         model_path: &Path,
         num_threads: usize,
     ) -> anyhow::Result<Self> {
@@ -36,9 +39,7 @@ impl SentimentAnalyzer {
             ));
         }
 
-        let session = SessionBuilder::new(environment)?
-            .with_intra_threads(num_threads)?
-            .with_model_from_file(&model_file)?;
+        let session = load_session(environment, &model_file, num_threads)?;
 
         let tokenizer = TokenizerWrapper::from_file(model_path, MAX_SEQ_LENGTH)?;
 
@@ -56,17 +57,17 @@ impl SentimentAnalyzer {
             Array2::from_shape_vec((1, encoding.attention_mask.len()), encoding.attention_mask)?;
 
         // Run inference
-        let outputs = self.session.run(ort::inputs![
-            "input_ids" => input_ids.view(),
-            "attention_mask" => attention_mask.view(),
-        ]?)?;
+        let mut session = lock_session(&self.session)?;
+        let outputs = session.run(ort::inputs![
+            "input_ids" => TensorRef::from_array_view(&input_ids)?,
+            "attention_mask" => TensorRef::from_array_view(&attention_mask)?,
+        ])?;
 
         // Get logits from output
-        let logits = outputs[0].try_extract_tensor::<f32>()?;
-        let logits_view = logits.view();
+        let logits = outputs[0].try_extract_array::<f32>()?;
 
         // Apply softmax and get prediction
-        let (label, score) = self.softmax_argmax(&logits_view);
+        let (label, score) = self.softmax_argmax(&logits);
 
         Ok(SentimentResult {
             label,

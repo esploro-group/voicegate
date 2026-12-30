@@ -56,18 +56,6 @@ impl TokenizerWrapper {
             attention_mask,
         })
     }
-
-    /// Encode text to token IDs (batch)
-    pub fn encode_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<TokenizerOutput>> {
-        texts.iter().map(|t| self.encode(t)).collect()
-    }
-
-    /// Decode token IDs to text
-    pub fn decode(&self, ids: &[u32], skip_special: bool) -> anyhow::Result<String> {
-        self.tokenizer
-            .decode(ids, skip_special)
-            .map_err(|e| anyhow::anyhow!("Decoding failed: {}", e))
-    }
 }
 
 /// Output from tokenization

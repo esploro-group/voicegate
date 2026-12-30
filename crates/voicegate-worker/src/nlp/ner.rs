@@ -4,11 +4,14 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 
-use ndarray::Array2;
-use ort::{Environment, Session, SessionBuilder};
+use ndarray::{Array2, Ix3};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::TensorRef;
 
+use super::engine::{load_session, lock_session};
 use super::tokenizer::TokenizerWrapper;
 use voicegate_common::{EntityCounts, EntityType, NamedEntity, NerResult};
 
@@ -28,17 +31,20 @@ const LABEL_MAP: &[(&str, Option<EntityType>)] = &[
     ("I-MISC", Some(EntityType::Other)),
 ];
 
+/// Prediction index to (is_begin, entity_type)
+type LabelMap = HashMap<usize, (bool, Option<EntityType>)>;
+
 /// Named Entity Recognition extractor
 pub struct NerExtractor {
-    session: Session,
+    session: Mutex<Session>,
     tokenizer: TokenizerWrapper,
-    label_map: HashMap<usize, (bool, Option<EntityType>)>, // (is_begin, entity_type)
+    label_map: LabelMap,
 }
 
 impl NerExtractor {
     /// Create a new NER extractor
     pub fn new(
-        environment: &Arc<Environment>,
+        environment: &Environment,
         model_path: &Path,
         num_threads: usize,
     ) -> anyhow::Result<Self> {
@@ -51,26 +57,14 @@ impl NerExtractor {
             ));
         }
 
-        let session = SessionBuilder::new(environment)?
-            .with_intra_threads(num_threads)?
-            .with_model_from_file(&model_file)?;
+        let session = load_session(environment, &model_file, num_threads)?;
 
         let tokenizer = TokenizerWrapper::from_file(model_path, MAX_SEQ_LENGTH)?;
-
-        // Build label map
-        let label_map: HashMap<usize, (bool, Option<EntityType>)> = LABEL_MAP
-            .iter()
-            .enumerate()
-            .map(|(idx, (label, entity_type))| {
-                let is_begin = label.starts_with("B-");
-                (idx, (is_begin, *entity_type))
-            })
-            .collect();
 
         Ok(Self {
             session,
             tokenizer,
-            label_map,
+            label_map: build_label_map(),
         })
     }
 
@@ -86,19 +80,18 @@ impl NerExtractor {
             Array2::from_shape_vec((1, encoding.attention_mask.len()), encoding.attention_mask)?;
 
         // Run inference
-        let outputs = self.session.run(ort::inputs![
-            "input_ids" => input_ids.view(),
-            "attention_mask" => attention_mask.view(),
-        ]?)?;
+        let mut session = lock_session(&self.session)?;
+        let outputs = session.run(ort::inputs![
+            "input_ids" => TensorRef::from_array_view(&input_ids)?,
+            "attention_mask" => TensorRef::from_array_view(&attention_mask)?,
+        ])?;
 
         // Get logits and convert to predictions
-        let logits = outputs[0].try_extract_tensor::<f32>()?;
-        let logits_view = logits.view();
-
         // Shape: [1, seq_len, num_labels]
-        let shape = logits_view.shape();
-        let seq_len = shape[1];
-        let num_labels = shape[2];
+        let logits = outputs[0]
+            .try_extract_array::<f32>()?
+            .into_dimensionality::<Ix3>()?;
+        let (_, seq_len, num_labels) = logits.dim();
 
         // Get argmax predictions
         let mut predictions: Vec<usize> = Vec::with_capacity(seq_len);
@@ -106,7 +99,7 @@ impl NerExtractor {
             let mut max_idx = 0;
             let mut max_val = f32::NEG_INFINITY;
             for j in 0..num_labels {
-                let val = logits_view[[0, i, j]];
+                let val = logits[[0, i, j]];
                 if val > max_val {
                     max_val = val;
                     max_idx = j;
@@ -116,7 +109,7 @@ impl NerExtractor {
         }
 
         // Decode entities from predictions
-        let entities = self.decode_entities(text, &predictions)?;
+        let entities = Self::decode_entities(&self.label_map, text, &predictions)?;
 
         // Count entities by type
         let mut counts = EntityCounts::default();
@@ -139,7 +132,7 @@ impl NerExtractor {
 
     /// Decode BIO predictions to entities
     fn decode_entities(
-        &self,
+        label_map: &LabelMap,
         text: &str,
         predictions: &[usize],
     ) -> anyhow::Result<Vec<NamedEntity>> {
@@ -157,7 +150,7 @@ impl NerExtractor {
             }
 
             let pred_idx = predictions[word_idx + 1]; // +1 to skip [CLS] token
-            let (is_begin, entity_type) = self.label_map.get(&pred_idx).unwrap_or(&(false, None));
+            let (is_begin, entity_type) = label_map.get(&pred_idx).unwrap_or(&(false, None));
 
             let word_start = text[char_offset..]
                 .find(word)
@@ -183,7 +176,7 @@ impl NerExtractor {
                 }
                 (Some(etype), false) => {
                     // Continuation of entity
-                    if let Some((ref mut entity_text, ref mut current_type, _, ref mut end)) =
+                    if let Some((ref mut entity_text, ref mut current_type, start, ref mut end)) =
                         current_entity
                     {
                         if *current_type == *etype {
@@ -198,7 +191,7 @@ impl NerExtractor {
                                 score: 0.9,
                                 ts: None,
                                 end_ts: None,
-                                char_start: current_entity.as_ref().unwrap().2,
+                                char_start: start,
                                 char_end: *end,
                             });
                             current_entity = Some((word.to_string(), *etype, word_start, word_end));
@@ -241,5 +234,56 @@ impl NerExtractor {
         }
 
         Ok(entities)
+    }
+}
+
+/// Build the prediction index to label mapping
+fn build_label_map() -> LabelMap {
+    LABEL_MAP
+        .iter()
+        .enumerate()
+        .map(|(idx, (label, entity_type))| {
+            let is_begin = label.starts_with("B-");
+            (idx, (is_begin, *entity_type))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const O: usize = 0;
+    const B_PER: usize = 1;
+    const I_PER: usize = 2;
+    const I_ORG: usize = 4;
+
+    /// Decode one label per word, adding the [CLS] and [SEP] predictions.
+    fn decode(text: &str, labels: &[usize]) -> Vec<(String, EntityType, usize, usize)> {
+        let predictions = [&[O], labels, &[O]].concat();
+        NerExtractor::decode_entities(&build_label_map(), text, &predictions)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.text, e.entity_type, e.char_start, e.char_end))
+            .collect()
+    }
+
+    #[test]
+    fn joins_words_of_one_entity() {
+        assert_eq!(
+            decode("call Jane Example today", &[O, B_PER, I_PER, O]),
+            [("Jane Example".to_string(), EntityType::Person, 5, 17)]
+        );
+    }
+
+    #[test]
+    fn type_change_without_begin_label_starts_a_new_entity() {
+        assert_eq!(
+            decode("Jane Example Testbank", &[B_PER, I_PER, I_ORG]),
+            [
+                ("Jane Example".to_string(), EntityType::Person, 0, 12),
+                ("Testbank".to_string(), EntityType::Organization, 13, 21),
+            ]
+        );
     }
 }

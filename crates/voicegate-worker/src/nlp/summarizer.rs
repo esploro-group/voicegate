@@ -3,31 +3,30 @@
 //! Uses DistilBART for abstractive summarization.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 use ndarray::Array2;
-use ort::{Environment, Session, SessionBuilder};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::TensorRef;
 
+use super::engine::{load_session, lock_session};
 use super::tokenizer::TokenizerWrapper;
 use voicegate_common::{SummaryResult, SummaryType};
 
 /// Maximum input sequence length
 const MAX_INPUT_LENGTH: usize = 1024;
 
-/// Maximum output sequence length
-const MAX_OUTPUT_LENGTH: usize = 256;
-
 /// Summarizer using ONNX model
 pub struct Summarizer {
-    encoder_session: Session,
-    decoder_session: Session,
+    encoder_session: Mutex<Session>,
     tokenizer: TokenizerWrapper,
 }
 
 impl Summarizer {
     /// Create a new summarizer
     pub fn new(
-        environment: &Arc<Environment>,
+        environment: &Environment,
         model_path: &Path,
         num_threads: usize,
     ) -> anyhow::Result<Self> {
@@ -45,32 +44,23 @@ impl Summarizer {
             }
 
             // For models that combine encoder/decoder
-            let session = SessionBuilder::new(environment)?
-                .with_intra_threads(num_threads)?
-                .with_model_from_file(&model_file)?;
+            let encoder_session = load_session(environment, &model_file, num_threads)?;
 
             let tokenizer = TokenizerWrapper::from_file(model_path, MAX_INPUT_LENGTH)?;
 
             return Ok(Self {
-                encoder_session: session.clone(),
-                decoder_session: session,
+                encoder_session,
                 tokenizer,
             });
         }
 
-        let encoder_session = SessionBuilder::new(environment)?
-            .with_intra_threads(num_threads)?
-            .with_model_from_file(&encoder_file)?;
-
-        let decoder_session = SessionBuilder::new(environment)?
-            .with_intra_threads(num_threads)?
-            .with_model_from_file(&decoder_file)?;
+        // The decoder isn't loaded: `summarize` doesn't run it yet.
+        let encoder_session = load_session(environment, &encoder_file, num_threads)?;
 
         let tokenizer = TokenizerWrapper::from_file(model_path, MAX_INPUT_LENGTH)?;
 
         Ok(Self {
             encoder_session,
-            decoder_session,
             tokenizer,
         })
     }
@@ -99,10 +89,10 @@ impl Summarizer {
             Array2::from_shape_vec((1, encoding.attention_mask.len()), encoding.attention_mask)?;
 
         // Run encoder
-        let encoder_outputs = self.encoder_session.run(ort::inputs![
-            "input_ids" => input_ids.view(),
-            "attention_mask" => attention_mask.view(),
-        ]?)?;
+        lock_session(&self.encoder_session)?.run(ort::inputs![
+            "input_ids" => TensorRef::from_array_view(&input_ids)?,
+            "attention_mask" => TensorRef::from_array_view(&attention_mask)?,
+        ])?;
 
         // For simple models, the output might already be the summary logits
         // For encoder-decoder models, we'd need to run the decoder with beam search
@@ -124,7 +114,7 @@ impl Summarizer {
     fn extractive_summary(&self, text: &str, max_words: usize) -> String {
         // Split into sentences
         let sentences: Vec<&str> = text
-            .split(|c| c == '.' || c == '!' || c == '?')
+            .split(['.', '!', '?'])
             .filter(|s| !s.trim().is_empty())
             .collect();
 
@@ -146,7 +136,7 @@ impl Summarizer {
                 // - First sentences (position bonus)
                 // - Medium-length sentences
                 let position_score = if i < 3 { 1.0 - (i as f32 * 0.2) } else { 0.3 };
-                let length_score = if word_count >= 5 && word_count <= 30 {
+                let length_score = if (5..=30).contains(&word_count) {
                     1.0
                 } else {
                     0.5

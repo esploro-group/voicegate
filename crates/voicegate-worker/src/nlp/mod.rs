@@ -17,11 +17,9 @@ mod tokenizer;
 mod topics;
 
 #[cfg(feature = "nlp")]
-pub use engine::NlpEngine;
+pub use engine::{NlpEngine, NlpEngineConfig};
 
-use voicegate_common::{
-    JobConfig, NerResult, NlpResults, SentimentResult, SummaryResult, TopicResult, Transcript,
-};
+use voicegate_common::{JobConfig, NlpResults, Transcript};
 
 /// NLP processor configuration
 #[derive(Debug, Clone)]

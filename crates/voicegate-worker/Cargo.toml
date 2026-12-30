@@ -64,9 +64,9 @@ metrics-exporter-prometheus.workspace = true
 axum.workspace = true
 
 # NLP / ONNX Runtime
-ort = { version = "2.0.0-rc.11", features = ["load-dynamic", "half"], optional = true }
+ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "half"], optional = true }
 tokenizers = { version = "0.20", optional = true }
-ndarray = { version = "0.16", optional = true }
+ndarray = { version = "0.17", optional = true }
 unicode-segmentation = { version = "1.11", optional = true }
 
 [features]
