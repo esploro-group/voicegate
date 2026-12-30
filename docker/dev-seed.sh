@@ -24,12 +24,13 @@ case "$key" in
   *[!A-Za-z0-9_]*) echo "VOICEGATE_DEV_API_KEY may only contain letters, digits and _" >&2; exit 1 ;;
 esac
 
-# Wait for the control plane to create its tables.
+# Wait for the control plane to run its migrations (PRAGMA user_version 2 is
+# the usage accounting rework, which removed the plan and balance columns).
 i=0
-until sqlite3 "$db" "SELECT 1 FROM tenants LIMIT 1;" >/dev/null 2>&1; do
+until [ "$(sqlite3 "$db" "PRAGMA user_version;" 2>/dev/null || echo 0)" -ge 2 ]; do
   i=$((i + 1))
   if [ "$i" -ge 30 ]; then
-    echo "tenants table not found in $db after 30 tries" >&2
+    echo "control plane migrations not applied in $db after 30 tries" >&2
     exit 1
   fi
   sleep 1
@@ -41,8 +42,8 @@ now="$(date +%s)"
 
 sqlite3 "$db" <<SQL
 .timeout 5000
-INSERT INTO tenants (id, email, api_key_hash, plan, free_balance_seconds, created_at, updated_at)
-  VALUES ('$tenant_id', '$email', '$hash', 'enterprise', 0, $now, $now)
+INSERT INTO tenants (id, email, api_key_hash, created_at, updated_at)
+  VALUES ('$tenant_id', '$email', '$hash', $now, $now)
   ON CONFLICT(id) DO UPDATE SET api_key_hash = excluded.api_key_hash, updated_at = excluded.updated_at;
 INSERT INTO api_keys (id, tenant_id, key_hash, name, created_at)
   VALUES ('key_dev', '$tenant_id', '$hash', 'Local development', $now)

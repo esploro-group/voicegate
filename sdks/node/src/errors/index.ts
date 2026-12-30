@@ -9,7 +9,6 @@ export {
   BadRequestError,
   ConflictError,
   RateLimitError,
-  InsufficientBalanceError,
   TimeoutError,
   JobFailedError,
   createErrorFromResponse,

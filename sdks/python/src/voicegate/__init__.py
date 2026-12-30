@@ -19,6 +19,9 @@ Example usage:
 from .client import VoicegateClient
 from .streaming import VoicegateStreamingClient
 from .models import (
+    Account,
+    AccountUsage,
+    ModelUsage,
     Job,
     JobStatus,
     Transcript,
@@ -45,6 +48,9 @@ __all__ = [
     "VoicegateClient",
     "VoicegateStreamingClient",
     # Models
+    "Account",
+    "AccountUsage",
+    "ModelUsage",
     "Job",
     "JobStatus",
     "Transcript",

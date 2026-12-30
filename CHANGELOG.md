@@ -33,6 +33,28 @@ versions may contain breaking changes.
 
 ### Changed
 
+- **Usage accounting**: the control plane records audio hours per tenant, engine and model; cost, balances, plans and the free-tier reset are removed (breaking: /account shape) (#23)
+  - `GET /account` returns `email` and `usage` (`total_duration_seconds`,
+    `job_count`, `by_model` per engine, model id and model revision). The
+    `balance_seconds`, `balance_minutes`, `free_balance_seconds` and `plan`
+    fields are removed now rather than kept as deprecated: they never reflected
+    anything real in a deployment inside the firm's own tenancy. The Node SDK
+    `Account` type follows; the Python SDK gains `get_account()`; the CLI's
+    `voicegate account` shows hours per model.
+  - The Node SDK's `InsufficientBalanceError` and the `insufficient_balance`
+    error code are removed; no job is refused for the audio already processed.
+    Rate limits (`rate_limits`) are unchanged.
+  - Control plane schemas are now versioned forward migrations (SQLite
+    `PRAGMA user_version`, DuckDB `schema_migrations`). Migration 2 adds
+    `engine`, `model_id` and `model_revision` to `usage_records` and drops its
+    cost column, drops the balance columns from `tenants`, and replaces the
+    DuckDB `daily_usage` and `monthly_billing` tables with `daily_usage_by_model`
+    and `monthly_usage`. Durations and job counts are copied across; usage
+    recorded before the migration shows engine `unknown` and model id
+    `legacy:<tier>`.
+  - The worker reports the transcript's `metadata.asr` engine, model id and
+    revision with each job. `docker/dev-seed.sh` waits for migration 2 and no
+    longer writes the removed columns.
 - README: each integration row links to its tracking issues here and in the other repo.
 
 - Docs, SDK metadata and crate descriptions describe voicegate as software that

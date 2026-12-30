@@ -21,12 +21,6 @@ pub struct ValidateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub balance_seconds: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub free_balance_seconds: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limits: Option<RateLimitsResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -63,9 +57,6 @@ pub async fn validate_api_key(
             return Ok(Json(ValidateResponse {
                 valid: false,
                 tenant_id: None,
-                plan: None,
-                balance_seconds: None,
-                free_balance_seconds: None,
                 rate_limits: None,
                 error: Some("Invalid API key".to_string()),
             }));
@@ -81,9 +72,6 @@ pub async fn validate_api_key(
         return Ok(Json(ValidateResponse {
             valid: false,
             tenant_id: Some(tenant.id),
-            plan: Some(tenant.plan),
-            balance_seconds: None,
-            free_balance_seconds: None,
             rate_limits: None,
             error: Some("Account is inactive".to_string()),
         }));
@@ -97,18 +85,11 @@ pub async fn validate_api_key(
         .flatten()
         .map(RateLimitsResponse::from);
 
-    tracing::debug!(
-        tenant_id = %tenant.id,
-        plan = %tenant.plan,
-        "API key validated successfully"
-    );
+    tracing::debug!(tenant_id = %tenant.id, "API key validated successfully");
 
     Ok(Json(ValidateResponse {
         valid: true,
         tenant_id: Some(tenant.id),
-        plan: Some(tenant.plan),
-        balance_seconds: Some(tenant.balance_seconds),
-        free_balance_seconds: Some(tenant.free_balance_seconds),
         rate_limits,
         error: None,
     }))

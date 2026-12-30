@@ -67,19 +67,6 @@ export class RateLimitError extends VoicegateError {
 }
 
 /**
- * Insufficient allowance error (402)
- * Thrown when the tenant's usage allowance is exhausted
- */
-export class InsufficientBalanceError extends VoicegateError {
-  constructor() {
-    super('insufficient_balance', 'Insufficient account balance', {
-      statusCode: 402,
-    });
-    this.name = 'InsufficientBalanceError';
-  }
-}
-
-/**
  * Timeout error
  * Thrown when an operation times out
  */
@@ -123,8 +110,6 @@ export function createErrorFromResponse(
       return new BadRequestError(message, body.details);
     case 401:
       return new AuthenticationError(message);
-    case 402:
-      return new InsufficientBalanceError();
     case 404:
       return new NotFoundError(message);
     case 409:

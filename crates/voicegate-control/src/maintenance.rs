@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Datelike;
-
 use crate::db::Database;
 
 /// Run periodic maintenance tasks
@@ -13,7 +11,6 @@ pub async fn run_maintenance_loop(db: Arc<Database>) {
 
     let mut health_check_interval = tokio::time::interval(Duration::from_secs(30));
     let mut cleanup_interval = tokio::time::interval(Duration::from_secs(3600)); // Hourly
-    let mut free_tier_reset_interval = tokio::time::interval(Duration::from_secs(86400)); // Daily
 
     loop {
         tokio::select! {
@@ -22,9 +19,6 @@ pub async fn run_maintenance_loop(db: Arc<Database>) {
             }
             _ = cleanup_interval.tick() => {
                 run_cleanup(&db).await;
-            }
-            _ = free_tier_reset_interval.tick() => {
-                reset_free_tier_balances(&db).await;
             }
         }
     }
@@ -69,22 +63,6 @@ async fn run_cleanup(_db: &Database) {
     // (Would need S3 client integration)
 
     tracing::info!("Cleanup tasks completed");
-}
-
-/// Reset free tier balances monthly
-async fn reset_free_tier_balances(_db: &Database) {
-    // Check if it's the first day of the month
-    let now = chrono::Utc::now();
-    if now.day() != 1 {
-        return;
-    }
-
-    tracing::info!("Resetting free tier balances");
-
-    // Would execute:
-    // UPDATE tenants SET free_balance_seconds = 3600 WHERE plan = 'free'
-
-    tracing::info!("Free tier balances reset");
 }
 
 /// S3 cleanup - delete expired jobs

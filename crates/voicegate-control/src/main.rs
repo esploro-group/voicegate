@@ -7,10 +7,10 @@
 //! with the API Gateway and Worker.
 
 // Tenant, quota and reporting helpers here are scaffolding for the tenant CLI (#18)
-// and the usage-accounting rework (#23), and are not called yet.
+// and are not all called yet.
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::signal;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -49,6 +49,13 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(db_path = %db_path, "Database initialized");
 
+    // Open the analytics database (usage rollups) and bring its schema up to date
+    let analytics_path = std::env::var("VOICEGATE_ANALYTICS_PATH")
+        .unwrap_or_else(|_| "/data/analytics.duckdb".to_string());
+    let analytics = Arc::new(Mutex::new(analytics::Analytics::new(&analytics_path)?));
+
+    tracing::info!(analytics_path = %analytics_path, "Analytics database initialized");
+
     // Start maintenance tasks
     let db_clone = db.clone();
     let maintenance_handle =
@@ -56,8 +63,11 @@ async fn main() -> anyhow::Result<()> {
 
     // Start analytics aggregation
     let db_clone = db.clone();
+    let analytics_clone = analytics.clone();
     let analytics_handle =
-        tokio::spawn(async move { analytics::run_aggregation_loop(db_clone).await });
+        tokio::spawn(
+            async move { analytics::run_aggregation_loop(db_clone, analytics_clone).await },
+        );
 
     // Start internal HTTP API server
     let internal_port: u16 = std::env::var("VOICEGATE_INTERNAL_API_PORT")
@@ -72,7 +82,8 @@ async fn main() -> anyhow::Result<()> {
 
     let db_clone = db.clone();
     let http_handle = tokio::spawn(async move {
-        if let Err(e) = http::run_server(db_clone, internal_port, internal_secret).await {
+        if let Err(e) = http::run_server(db_clone, analytics, internal_port, internal_secret).await
+        {
             tracing::error!(error = %e, "Internal HTTP server failed");
         }
     });

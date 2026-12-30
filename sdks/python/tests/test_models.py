@@ -2,6 +2,7 @@
 
 import pytest
 from voicegate.models import (
+    Account,
     Element,
     ElementType,
     FinalTranscript,
@@ -15,6 +16,43 @@ from voicegate.models import (
     SentimentResult,
     Transcript,
 )
+
+
+class TestAccount:
+    """Tests for the Account model."""
+
+    def test_from_dict(self):
+        """Usage totals parse; the removed balance and plan fields are not there."""
+        data = {
+            "email": "desk@example.com",
+            "usage": {
+                "total_duration_seconds": 7200.0,
+                "job_count": 4,
+                "by_model": [
+                    {
+                        "engine": "tinyasr",
+                        "model_id": "en-ru-uk",
+                        "model_revision": "abc123",
+                        "duration_seconds": 5400.0,
+                        "job_count": 3,
+                    },
+                    {
+                        "engine": "whisper",
+                        "model_id": "large-v3-turbo",
+                        "duration_seconds": 1800.0,
+                        "job_count": 1,
+                    },
+                ],
+            },
+        }
+        account = Account.from_dict(data)
+        assert account.email == "desk@example.com"
+        assert account.usage.total_hours == 2.0
+        assert account.usage.job_count == 4
+        assert account.usage.by_model[0].model_revision == "abc123"
+        assert account.usage.by_model[1].model_revision is None
+        assert not hasattr(account, "balance_seconds")
+        assert not hasattr(account, "plan")
 
 
 class TestJob:

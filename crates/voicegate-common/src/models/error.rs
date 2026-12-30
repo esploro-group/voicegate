@@ -59,10 +59,6 @@ impl ApiError {
             "Rate limit exceeded. Please try again later.",
         )
     }
-
-    pub fn insufficient_balance() -> Self {
-        Self::new("insufficient_balance", "Insufficient account balance")
-    }
 }
 
 /// Application error type
@@ -82,9 +78,6 @@ pub enum VoicegateError {
 
     #[error("Rate limited")]
     RateLimited,
-
-    #[error("Insufficient balance")]
-    InsufficientBalance,
 
     #[error("Storage error: {0}")]
     Storage(String),
@@ -113,7 +106,6 @@ impl From<VoicegateError> for ApiError {
             VoicegateError::BadRequest(msg) => ApiError::new("bad_request", msg),
             VoicegateError::Conflict(msg) => ApiError::new("conflict", msg),
             VoicegateError::RateLimited => ApiError::rate_limited(),
-            VoicegateError::InsufficientBalance => ApiError::insufficient_balance(),
             VoicegateError::Storage(msg) => ApiError::new("storage_error", msg),
             VoicegateError::Asr(msg) => ApiError::new("asr_error", msg),
             VoicegateError::Audio(msg) => ApiError::new("audio_error", msg),

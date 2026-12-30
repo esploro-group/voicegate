@@ -123,6 +123,5 @@ Recording and the ledger are the base. Built on them:
 - Which capture source comes first: Teams compliance recording or SIPREC?
 - Which cloud should the first reference deployment use? Azure is assumed, to match deskcore.
 - Should the REST endpoints that follow the Rev.ai job API shape be kept as an optional compatibility layer, or replaced by a voicegate-native API?
-- What should replace the per-minute usage metering in the control plane, which assumes a multi-tenant service rather than one deployment per firm?
 - Which text-to-speech and speech-to-text models should the voice agents use, given they must run in the tenancy (open weights versus a cloud-native in-region service)?
 - Which voice-agent use case comes first: authenticated balance and status queries, appointment booking, or collections?

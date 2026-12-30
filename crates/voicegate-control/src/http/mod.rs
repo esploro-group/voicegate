@@ -2,7 +2,7 @@
 //!
 //! Exposes internal endpoints for API Gateway and Worker communication.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     Router, middleware,
@@ -10,7 +10,9 @@ use axum::{
 };
 use tower_http::trace::TraceLayer;
 
+use crate::analytics::Analytics;
 use crate::db::Database;
+use crate::tenants::TenantService;
 
 mod auth;
 mod internal_auth;
@@ -21,11 +23,17 @@ mod usage;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
+    pub tenants: Arc<TenantService>,
 }
 
 /// Create the HTTP router for internal API
-pub fn create_router(db: Arc<Database>, internal_secret: String) -> Router {
-    let state = AppState { db };
+pub fn create_router(
+    db: Arc<Database>,
+    analytics: Arc<Mutex<Analytics>>,
+    internal_secret: String,
+) -> Router {
+    let tenants = Arc::new(TenantService::new(db.clone(), analytics));
+    let state = AppState { db, tenants };
 
     Router::new()
         // Health check (no auth required)
@@ -36,6 +44,7 @@ pub fn create_router(db: Arc<Database>, internal_secret: String) -> Router {
         .route("/internal/limits/check", post(limits::check_limits))
         // Usage endpoints
         .route("/internal/usage/record", post(usage::record_usage))
+        .route("/internal/account", post(usage::get_account))
         // Apply internal auth middleware to all routes except health
         .layer(middleware::from_fn_with_state(
             internal_secret,
@@ -53,10 +62,11 @@ async fn health_check() -> &'static str {
 /// Run the internal HTTP server
 pub async fn run_server(
     db: Arc<Database>,
+    analytics: Arc<Mutex<Analytics>>,
     port: u16,
     internal_secret: String,
 ) -> anyhow::Result<()> {
-    let app = create_router(db, internal_secret);
+    let app = create_router(db, analytics, internal_secret);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
 

@@ -55,7 +55,7 @@ tags:
   - name: Vocabularies
     description: Custom vocabulary management
   - name: Account
-    description: Account information
+    description: The calling tenant's contact email and usage totals
 
 paths:
   /jobs:
@@ -375,17 +375,44 @@ paths:
   /account:
     get:
       tags: [Account]
-      summary: Get account information
+      summary: Get usage totals for the calling tenant
+      description: |
+        Returns the contact email recorded for the calling tenant (a desk or team)
+        and the audio it has processed since it was created: total seconds and
+        completed jobs, and the same split by ASR engine, model id and model
+        revision (the values in each transcript's `metadata.asr`).
+
+        Earlier versions returned `balance_seconds`, `balance_minutes`,
+        `free_balance_seconds` and `plan`. Those fields were removed: voicegate
+        runs inside the firm's own tenancy and never refuses a job for the
+        amount of audio already processed. Rate limits still apply.
       operationId: getAccount
       responses:
         '200':
-          description: Account details
+          description: Contact email and usage totals
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Account'
+              example:
+                email: rates-desk@example.com
+                usage:
+                  total_duration_seconds: 7200.0
+                  job_count: 4
+                  by_model:
+                    - engine: tinyasr
+                      model_id: TelegramMessenger/TinyASR/models/en-ru-uk.tzf.gz
+                      model_revision: 0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
+                      duration_seconds: 5400.0
+                      job_count: 3
+                    - engine: whisper
+                      model_id: ggml-large-v3-turbo.bin
+                      duration_seconds: 1800.0
+                      job_count: 1
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
 components:
   securitySchemes:
@@ -659,24 +686,59 @@ components:
 
     Account:
       type: object
+      required: [email, usage]
       properties:
         email:
           type: string
           format: email
-        balance_seconds:
-          type: integer
-          description: Remaining usage allowance for this tenant, in seconds
-        balance_minutes:
+          description: Contact email recorded for the tenant
+        usage:
+          $ref: '#/components/schemas/AccountUsage'
+
+    AccountUsage:
+      type: object
+      description: Audio processed by the tenant since it was created
+      required: [total_duration_seconds, job_count, by_model]
+      properties:
+        total_duration_seconds:
           type: number
-          format: float
-          description: Remaining usage allowance for this tenant, in minutes
-        free_balance_seconds:
+          format: double
+          description: Seconds of audio transcribed, over all engines and models
+        job_count:
           type: integer
-          description: Field kept for compatibility with the Rev.ai account shape
-        plan:
+          format: int64
+          description: Completed jobs, over all engines and models
+        by_model:
+          type: array
+          description: The same totals split by engine, model id and model revision
+          items:
+            $ref: '#/components/schemas/ModelUsage'
+
+    ModelUsage:
+      type: object
+      required: [engine, model_id, duration_seconds, job_count]
+      properties:
+        engine:
           type: string
-          description: Field kept for compatibility with the Rev.ai account shape
-          enum: [free, standard, turbo, enterprise]
+          description: |
+            ASR engine, as in a transcript's `metadata.asr.engine` (`tinyasr`,
+            `whisper`). `unknown` for usage recorded before engines were tracked.
+        model_id:
+          type: string
+          description: |
+            Model identifier, as in `metadata.asr.model_id`. Usage recorded before
+            models were tracked shows the old tier label as `legacy:<tier>`.
+        model_revision:
+          type: string
+          description: Model revision, as in `metadata.asr.model_revision`, when known
+        duration_seconds:
+          type: number
+          format: double
+          description: Seconds of audio transcribed with this model
+        job_count:
+          type: integer
+          format: int64
+          description: Completed jobs with this model
 
     Error:
       type: object

@@ -270,14 +270,20 @@ impl Worker {
             "Job completed"
         );
 
-        // Record usage with Control Plane
+        // Record usage with Control Plane, by the engine and model that produced
+        // the transcript (the engine's own provenance if the transcript has none)
+        let asr = transcript
+            .metadata
+            .as_ref()
+            .map(|m| m.asr.clone())
+            .unwrap_or_else(|| self.asr.provenance());
         if let Err(e) = self
             .control
             .record_usage(
                 &metadata.tenant_id,
                 job_id,
                 duration_seconds,
-                &self.config.asr.model_tier,
+                &asr,
                 None, // processing_time_ms - could track this
                 "completed",
             )

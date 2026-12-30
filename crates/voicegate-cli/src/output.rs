@@ -111,22 +111,37 @@ pub fn format_job_list(jobs: &[Job], format: OutputFormat) -> String {
     }
 }
 
-/// Format account info
+/// Format account info: contact email and audio processed, by engine and model
 pub fn format_account(account: &Account, format: OutputFormat) -> String {
     match format {
         OutputFormat::Json => serde_json::to_string_pretty(account).unwrap_or_default(),
         _ => {
-            format!(
+            let usage = &account.usage;
+            let mut output = format!(
                 "Email:           {}\n\
-                 Plan:            {:?}\n\
-                 Balance:         {:.2} minutes ({} seconds)\n\
-                 Free Balance:    {} seconds",
+                 Audio processed: {:.2} hours ({:.0} seconds)\n\
+                 Jobs:            {}",
                 account.email.cyan(),
-                account.plan,
-                account.balance_minutes,
-                account.balance_seconds,
-                account.free_balance_seconds
-            )
+                usage.total_duration_seconds / 3600.0,
+                usage.total_duration_seconds,
+                usage.job_count
+            );
+            for model in &usage.by_model {
+                let revision = model
+                    .model_revision
+                    .as_deref()
+                    .map(|r| format!(" @ {r}"))
+                    .unwrap_or_default();
+                output.push_str(&format!(
+                    "\n  {} {}{}: {:.2} hours, {} jobs",
+                    model.engine,
+                    model.model_id,
+                    revision,
+                    model.duration_seconds / 3600.0,
+                    model.job_count
+                ));
+            }
+            output
         }
     }
 }
@@ -144,4 +159,31 @@ pub fn print_error(message: &str) {
 /// Print info message
 pub fn print_info(message: &str) {
     println!("{} {}", "ℹ".blue().bold(), message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voicegate_common::{AccountUsage, ModelUsage};
+
+    #[test]
+    fn text_account_shows_hours_per_model() {
+        colored::control::set_override(false);
+        let account = Account {
+            email: "desk@example.com".to_string(),
+            usage: AccountUsage::from_models(vec![ModelUsage {
+                engine: "tinyasr".to_string(),
+                model_id: "en-ru-uk".to_string(),
+                model_revision: Some("abc123".to_string()),
+                duration_seconds: 5400.0,
+                job_count: 3,
+            }]),
+        };
+
+        let text = format_account(&account, OutputFormat::Text);
+        assert!(text.contains("Audio processed: 1.50 hours (5400 seconds)"));
+        assert!(text.contains("Jobs:            3"));
+        assert!(text.contains("tinyasr en-ru-uk @ abc123: 1.50 hours, 3 jobs"));
+        assert!(!text.to_lowercase().contains("balance"));
+    }
 }

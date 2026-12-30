@@ -2,7 +2,7 @@
 
 Python client for the voicegate transcription API. voicegate runs inside the firm's own cloud tenancy, so the client connects to the firm's own deployment.
 
-Some methods on this page (vocabularies and account) describe the intended client surface and are not yet in `sdks/python`. [sdks/python/README.md](../../sdks/python/README.md) lists what the client implements today.
+Some methods on this page (vocabularies) describe the intended client surface and are not yet in `sdks/python`. [sdks/python/README.md](../../sdks/python/README.md) lists what the client implements today.
 
 ## Installation
 
@@ -233,13 +233,16 @@ vocabs = client.list_vocabularies()
 client.delete_vocabulary(vocab.id)
 ```
 
-## Account Information
+## Account and Usage
+
+`get_account()` returns the tenant's contact email and the audio it has processed, in total and per ASR engine and model. There is no balance: a job is never refused for the amount of audio already processed.
 
 ```python
-# Get account info
 account = client.get_account()
 print(f"Email: {account.email}")
-print(f"Remaining allowance: {account.balance_minutes} minutes")
+print(f"Audio processed: {account.usage.total_hours:.2f} hours in {account.usage.job_count} jobs")
+for model in account.usage.by_model:
+    print(f"  {model.engine} {model.model_id}: {model.duration_seconds / 3600:.2f} hours")
 ```
 
 ## Error Handling

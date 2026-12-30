@@ -268,13 +268,18 @@ const vocabs = await client.listVocabularies();
 await client.deleteVocabulary(vocab.id);
 ```
 
-## Account Information
+## Account and Usage
+
+`getAccount()` returns the tenant's contact email and the audio it has processed, in total and per ASR engine and model. There is no balance: a job is never refused for the amount of audio already processed.
 
 ```javascript
-// Get account info
 const account = await client.getAccount();
 console.log(`Email: ${account.email}`);
-console.log(`Remaining allowance: ${account.balanceMinutes} minutes`);
+const hours = account.usage.totalDurationSeconds / 3600;
+console.log(`Audio processed: ${hours.toFixed(2)} hours in ${account.usage.jobCount} jobs`);
+for (const model of account.usage.byModel) {
+  console.log(`  ${model.engine} ${model.modelId}: ${(model.durationSeconds / 3600).toFixed(2)} hours`);
+}
 ```
 
 ## Error Handling
@@ -285,8 +290,7 @@ const {
   VoicegateError,
   AuthenticationError,
   NotFoundError,
-  RateLimitError,
-  InsufficientBalanceError
+  RateLimitError
 } = require('voicegate-node-sdk');
 
 const client = new VoicegateClient('your_api_key');
@@ -300,8 +304,6 @@ try {
     console.log('Invalid API key');
   } else if (error instanceof RateLimitError) {
     console.log('Too many requests, please wait');
-  } else if (error instanceof InsufficientBalanceError) {
-    console.log("This tenant's usage allowance is exhausted");
   } else if (error instanceof VoicegateError) {
     console.log(`Error: ${error.error}`);
     console.log(`Message: ${error.message}`);

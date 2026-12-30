@@ -159,7 +159,7 @@ try {
 | `createVocabulary(options)` | Create custom vocabulary |
 | `listVocabularies()` | List vocabularies |
 | `deleteVocabulary(vocabId)` | Delete vocabulary |
-| `getAccount()` | Get account info |
+| `getAccount()` | Contact email and audio processed, by engine and model |
 
 ### VoicegateStreamingClient
 

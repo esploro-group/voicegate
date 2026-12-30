@@ -1,7 +1,7 @@
 //! Account routes
 //!
 //! Endpoints:
-//! - GET /account - Get account information
+//! - GET /account - Contact email and usage totals for the caller's tenant
 
 use std::sync::Arc;
 
@@ -10,13 +10,13 @@ use axum::{Json, Router, extract::State, http::StatusCode, response::IntoRespons
 use crate::handlers;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
-use voicegate_common::ApiError;
+use voicegate_common::{ApiError, VoicegateError};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new().route("/account", get(get_account))
 }
 
-/// GET /account - Get account information
+/// GET /account - Contact email and audio processed, by engine and model
 async fn get_account(
     State(state): State<Arc<AppState>>,
     user: AuthenticatedUser,
@@ -24,5 +24,11 @@ async fn get_account(
     handlers::account::get_account(&state, &user.tenant_id)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(e.into())))
+        .map_err(|e| {
+            let status = match e {
+                VoicegateError::NotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(e.into()))
+        })
 }

@@ -15,6 +15,7 @@ from .errors import (
     VoicegateError,
 )
 from .models import (
+    Account,
     Job,
     JobPriority,
     NlpResults,
@@ -193,6 +194,16 @@ class VoicegateClient:
         response = self._client.post("/jobs", data=data, files=files)
         self._handle_error(response)
         return Job.from_dict(response.json())
+
+    def get_account(self) -> Account:
+        """Get the caller's account: contact email and audio processed.
+
+        Returns:
+            Account: usage totals for the tenant, by engine and model
+        """
+        response = self._client.get("/account")
+        self._handle_error(response)
+        return Account.from_dict(response.json())
 
     def get_job(self, job_id: str) -> Job:
         """Get job details.

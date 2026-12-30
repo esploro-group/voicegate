@@ -16,22 +16,14 @@ use voicegate_common::ApiError;
 use crate::state::AppState;
 
 /// Authenticated user extracted from request
+///
+/// A tenant (a desk or team) has no balance: an authenticated request is never
+/// refused for the amount of audio already processed. Rate limits still apply.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // hosted-era balance fields; removed with the usage-accounting rework (#23)
 pub struct AuthenticatedUser {
     pub tenant_id: String,
+    #[allow(dead_code)] // kept for handlers that call the control plane on the caller's behalf
     pub api_key: String,
-    pub plan: String,
-    pub balance_seconds: i64,
-    pub free_balance_seconds: i64,
-}
-
-#[allow(dead_code)] // see #23
-impl AuthenticatedUser {
-    /// Total available balance (free + paid)
-    pub fn total_balance(&self) -> i64 {
-        self.balance_seconds + self.free_balance_seconds
-    }
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthenticatedUser {
@@ -108,59 +100,6 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUser {
         Ok(AuthenticatedUser {
             tenant_id,
             api_key: token.to_string(),
-            plan: auth_result.plan.unwrap_or_else(|| "free".to_string()),
-            balance_seconds: auth_result.balance_seconds.unwrap_or(0),
-            free_balance_seconds: auth_result.free_balance_seconds.unwrap_or(0),
         })
-    }
-}
-
-/// Check if user has sufficient balance for estimated duration
-#[allow(dead_code)] // see #23
-pub fn check_balance(user: &AuthenticatedUser, estimated_duration: f64) -> Result<(), ApiError> {
-    let required = estimated_duration.ceil() as i64;
-    if user.total_balance() < required {
-        return Err(ApiError::new(
-            "insufficient_balance",
-            format!(
-                "Insufficient balance. Required: {}s, Available: {}s",
-                required,
-                user.total_balance()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_authenticated_user_balance() {
-        let user = AuthenticatedUser {
-            tenant_id: "test".to_string(),
-            api_key: "voicegate_test_key".to_string(),
-            plan: "free".to_string(),
-            balance_seconds: 100,
-            free_balance_seconds: 3600,
-        };
-
-        assert_eq!(user.total_balance(), 3700);
-    }
-
-    #[test]
-    fn test_check_balance() {
-        let user = AuthenticatedUser {
-            tenant_id: "test".to_string(),
-            api_key: "voicegate_test_key".to_string(),
-            plan: "free".to_string(),
-            balance_seconds: 0,
-            free_balance_seconds: 60,
-        };
-
-        assert!(check_balance(&user, 30.0).is_ok());
-        assert!(check_balance(&user, 60.0).is_ok());
-        assert!(check_balance(&user, 61.0).is_err());
     }
 }

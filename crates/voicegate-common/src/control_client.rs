@@ -5,6 +5,8 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use crate::{Account, AsrProvenance};
+
 /// Control Plane client for internal API communication
 #[derive(Clone)]
 pub struct ControlPlaneClient {
@@ -92,12 +94,15 @@ impl ControlPlaneClient {
     }
 
     /// Record usage after job completion
+    ///
+    /// `asr` is the engine and model that produced the transcript (its
+    /// `metadata.asr`), so usage can be reported per engine and model.
     pub async fn record_usage(
         &self,
         tenant_id: &str,
         job_id: &str,
         duration_seconds: f64,
-        model_tier: &str,
+        asr: &AsrProvenance,
         processing_time_ms: Option<i64>,
         status: &str,
     ) -> Result<RecordUsageResponse, ControlPlaneError> {
@@ -111,7 +116,9 @@ impl ControlPlaneClient {
                 tenant_id: tenant_id.to_string(),
                 job_id: job_id.to_string(),
                 duration_seconds,
-                model_tier: model_tier.to_string(),
+                engine: asr.engine.clone(),
+                model_id: asr.model_id.clone(),
+                model_revision: asr.model_revision.clone(),
                 processing_time_ms,
                 status: Some(status.to_string()),
             })
@@ -129,6 +136,41 @@ impl ControlPlaneClient {
 
         response
             .json::<RecordUsageResponse>()
+            .await
+            .map_err(|e| ControlPlaneError::Parse(e.to_string()))
+    }
+
+    /// Get the account (contact email and usage totals) for a tenant
+    pub async fn get_account(&self, tenant_id: &str) -> Result<Account, ControlPlaneError> {
+        let url = format!("{}/internal/account", self.base_url);
+
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.internal_secret))
+            .json(&AccountRequest {
+                tenant_id: tenant_id.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| ControlPlaneError::Connection(e.to_string()))?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ControlPlaneError::NotFound(format!(
+                "tenant {tenant_id} not found"
+            )));
+        }
+
+        if !response.status().is_success() {
+            return Err(ControlPlaneError::Request(format!(
+                "HTTP {}: {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            )));
+        }
+
+        response
+            .json::<Account>()
             .await
             .map_err(|e| ControlPlaneError::Parse(e.to_string()))
     }
@@ -159,6 +201,9 @@ pub enum ControlPlaneError {
 
     #[error("Failed to parse response: {0}")]
     Parse(String),
+
+    #[error("Not found: {0}")]
+    NotFound(String),
 }
 
 // Request/Response types
@@ -173,9 +218,6 @@ struct AuthValidateRequest {
 pub struct AuthValidateResponse {
     pub valid: bool,
     pub tenant_id: Option<String>,
-    pub plan: Option<String>,
-    pub balance_seconds: Option<i64>,
-    pub free_balance_seconds: Option<i64>,
     pub rate_limits: Option<RateLimitsInfo>,
     pub error: Option<String>,
 }
@@ -208,7 +250,9 @@ struct RecordUsageRequest {
     tenant_id: String,
     job_id: String,
     duration_seconds: f64,
-    model_tier: String,
+    engine: String,
+    model_id: String,
+    model_revision: Option<String>,
     processing_time_ms: Option<i64>,
     status: Option<String>,
 }
@@ -217,6 +261,10 @@ struct RecordUsageRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecordUsageResponse {
     pub recorded: bool,
-    pub remaining_balance_seconds: Option<i64>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AccountRequest {
+    tenant_id: String,
 }

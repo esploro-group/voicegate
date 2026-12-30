@@ -55,6 +55,44 @@ class Job(BaseModel):
         return cls.model_validate(data)
 
 
+class ModelUsage(BaseModel):
+    """Usage for one engine and model."""
+
+    engine: str
+    model_id: str
+    model_revision: Optional[str] = None
+    duration_seconds: float
+    job_count: int
+
+    # `model_id` and `model_revision` are API field names, not pydantic settings
+    model_config = {"protected_namespaces": ()}
+
+
+class AccountUsage(BaseModel):
+    """Audio processed by a tenant (a desk or team)."""
+
+    total_duration_seconds: float
+    job_count: int
+    by_model: list[ModelUsage] = Field(default_factory=list)
+
+    @property
+    def total_hours(self) -> float:
+        """Hours of audio transcribed, over all engines and models."""
+        return self.total_duration_seconds / 3600.0
+
+
+class Account(BaseModel):
+    """Account information returned by ``GET /account``."""
+
+    email: str
+    usage: AccountUsage
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Account":
+        """Create Account from dictionary."""
+        return cls.model_validate(data)
+
+
 class ElementType(str, Enum):
     """Transcript element type."""
 

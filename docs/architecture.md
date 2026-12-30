@@ -99,7 +99,7 @@ tracing = "0.1"
 
 ### Control Plane Node
 
-**Purpose**: Tenant management, usage metering, analytics
+**Purpose**: Tenant management, usage records (audio seconds and job counts per tenant, engine and model), analytics
 
 | Spec | Value |
 |------|-------|

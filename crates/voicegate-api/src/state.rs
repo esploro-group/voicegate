@@ -22,6 +22,7 @@ pub struct AppState {
     pub redis: ConnectionManager,
 
     /// Local sled database for caching
+    #[allow(dead_code)] // opened at startup, not read yet (as in the worker)
     pub cache: Arc<Db>,
 
     /// Control Plane client for auth and usage tracking

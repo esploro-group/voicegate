@@ -106,6 +106,7 @@ Main client for async (batch) transcription.
 
 - `submit_job_url(url, **options)` - Submit job from URL
 - `submit_job_file(file, **options)` - Submit job from file
+- `get_account()` - Contact email and audio processed, by engine and model
 - `get_job(job_id)` - Get job details
 - `list_jobs(limit, starting_after)` - List jobs
 - `delete_job(job_id)` - Delete a job
