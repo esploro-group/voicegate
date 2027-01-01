@@ -68,6 +68,8 @@ async fn api(gate: String, store: Arc<Store>) -> String {
         s3_audio_key: None,
         s3_transcript_key: None,
         s3_nlp_key: None,
+        original_sha256: None,
+        redaction_attempts: 0,
     };
     let mock = Router::new()
         .route("/internal/auth/validate",post(|| async {Json(json!({"valid":true,"tenant_id":"desk","key_id":"key_123"}))}))

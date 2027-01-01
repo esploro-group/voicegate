@@ -34,6 +34,8 @@ pub async fn submit_job(
         s3_audio_key: None,
         s3_transcript_key: None,
         s3_nlp_key: None,
+        original_sha256: None,
+        redaction_attempts: 0,
     };
 
     // Store job metadata in S3

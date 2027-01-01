@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
+use chrono::{DateTime, Utc};
 use redis::aio::ConnectionManager;
 use sled::Db;
 
@@ -14,8 +15,10 @@ use crate::audio::AudioProcessor;
 #[cfg(feature = "nlp")]
 use crate::nlp::{NlpEngine, NlpEngineConfig, NlpProcessorConfig, TranscriptNlpProcessor};
 use crate::postprocess::{PostProcessConfig, TranscriptPostProcessor};
-use crate::redaction::{self, Regulus};
-use voicegate_common::{AppConfig, ControlPlaneClient, JobMetadata, VocabularyMetadata};
+use crate::redaction::{self, RedactError, Regulus, RetryQueue};
+use voicegate_common::{
+    AppConfig, ControlPlaneClient, JobMetadata, RedactionStatus, Transcript, VocabularyMetadata,
+};
 
 /// Priority queues to poll (in order)
 const QUEUES: &[&str] = &[
@@ -25,6 +28,9 @@ const QUEUES: &[&str] = &[
     "queue:jobs:low",
     "queue:jobs:batch",
 ];
+
+/// Jobs whose transcript redaction will be tried again
+const REDACTION_RETRIES: &str = "queue:redaction:retries";
 
 /// Worker for processing transcription jobs
 pub struct Worker {
@@ -41,6 +47,7 @@ pub struct Worker {
     control: ControlPlaneClient,
     /// Redacts transcripts; `None` when redaction is off
     regulus: Option<Regulus>,
+    redaction_retries: RetryQueue,
     running: AtomicBool,
 }
 
@@ -75,6 +82,7 @@ impl Worker {
         // Initialize Redis connection
         let redis_client = redis::Client::open(config.redis.url.as_str())?;
         let redis = ConnectionManager::new(redis_client).await?;
+        let redaction_retries = RetryQueue::new(redis.clone(), REDACTION_RETRIES);
 
         // Initialize local cache
         let cache = Arc::new(sled::open("/tmp/voicegate-worker-cache")?);
@@ -100,6 +108,7 @@ impl Worker {
             nlp,
             control,
             regulus,
+            redaction_retries,
             running: AtomicBool::new(true),
         })
     }
@@ -109,9 +118,17 @@ impl Worker {
         tracing::info!("Worker started, polling for jobs...");
 
         while self.running.load(Ordering::SeqCst) {
-            // Poll queues in priority order
-            let mut found_job = false;
+            // At most one retry between two jobs: retries may slow transcription down, but
+            // neither they nor their errors stop it
+            let mut found_job = match self.retry_redaction(Utc::now()).await {
+                Ok(retried) => retried,
+                Err(e) => {
+                    tracing::error!(error = %e, "Failed to read the redaction retries");
+                    false
+                }
+            };
 
+            // Poll queues in priority order
             for queue in QUEUES {
                 if let Some(job_id) = self.pop_job(queue).await? {
                     found_job = true;
@@ -224,83 +241,26 @@ impl Worker {
 
         // Store transcript
         let transcript_key = format!("jobs/{}/transcript.json", job_id);
-        let transcript_json = serde_json::to_string(&transcript)?;
-        self.s3
-            .put_object()
-            .bucket(&self.config.storage.bucket)
-            .key(&transcript_key)
-            .body(ByteStream::from(transcript_json.into_bytes()))
-            .content_type("application/json")
-            .send()
-            .await?;
+        let transcript_json = serde_json::to_vec(&transcript)?;
+        metadata.original_sha256 = Some(redaction::sha256(&transcript_json));
+        self.put_json(&transcript_key, transcript_json).await?;
 
         // Update metadata
         metadata.s3_transcript_key = Some(transcript_key);
 
-        let redactor = self
-            .regulus
-            .as_ref()
-            .map(|regulus| regulus.for_job(&metadata.tenant_id, job_id));
-        #[cfg_attr(not(feature = "nlp"), allow(unused_variables))]
-        let readable = redaction::readable_transcript(
-            &self.s3,
-            &self.config.storage.bucket,
-            &mut metadata.job,
-            &transcript,
-            redactor.as_ref(),
-        )
-        .await;
-
-        // Run NLP analysis if enabled. Its results quote the transcript, so they come from
-        // the version that reviewers may read.
-        #[cfg(feature = "nlp")]
-        if metadata.config.has_nlp_enabled()
-            && let Some(transcript) = &readable
+        self.derive_readable(&mut metadata, &transcript).await?;
+        if metadata.job.redaction == Some(RedactionStatus::Pending)
+            && let Err(e) = self
+                .redaction_retries
+                .schedule(job_id, metadata.redaction_attempts)
+                .await
         {
-            let nlp_results = self.nlp.as_ref().map(|engine| {
-                let nlp_config = NlpProcessorConfig::from(&metadata.config);
-                let processor = TranscriptNlpProcessor::new(engine.clone(), &nlp_config);
-                // CPU-bound, like transcription
-                tokio::task::block_in_place(|| processor.process(transcript, job_id))
-            });
-            if nlp_results.is_none() {
-                tracing::warn!(job_id = %job_id, "NLP requested but unavailable, skipping");
-            }
-
-            if let Some(nlp_results) = nlp_results.filter(|results| results.has_results()) {
-                // Store NLP results in S3
-                let nlp_key = format!("jobs/{}/nlp.json", job_id);
-                let nlp_json = serde_json::to_string(&nlp_results)?;
-                self.s3
-                    .put_object()
-                    .bucket(&self.config.storage.bucket)
-                    .key(&nlp_key)
-                    .body(ByteStream::from(nlp_json.into_bytes()))
-                    .content_type("application/json")
-                    .send()
-                    .await?;
-
-                metadata.s3_nlp_key = Some(nlp_key);
-
-                tracing::info!(
-                    job_id = %job_id,
-                    sentiment = metadata.config.extract_sentiment,
-                    entities = metadata.config.extract_entities,
-                    topics = metadata.config.extract_topics,
-                    summary = metadata.config.summarize,
-                    "NLP analysis complete"
-                );
-            }
+            // Pending means that there will be another attempt.
+            tracing::error!(job_id = %job_id, error = %e, "Failed to schedule redaction retry");
+            metadata.job.redaction = Some(RedactionStatus::Failed);
         }
 
-        let metadata_json = serde_json::to_string(&metadata)?;
-        self.s3
-            .put_object()
-            .bucket(&self.config.storage.bucket)
-            .key(&metadata_key)
-            .body(ByteStream::from(metadata_json.into_bytes()))
-            .content_type("application/json")
-            .send()
+        self.put_json(&metadata_key, serde_json::to_vec(&metadata)?)
             .await?;
 
         tracing::info!(
@@ -350,6 +310,168 @@ impl Worker {
         }
 
         Ok(())
+    }
+
+    /// Create what reviewers may read: the redacted transcript if redaction is on, and the NLP
+    /// results. Records the outcome in `metadata`, which the caller stores.
+    async fn derive_readable(
+        &self,
+        metadata: &mut JobMetadata,
+        transcript: &Transcript,
+    ) -> anyhow::Result<()> {
+        let redactor = self
+            .regulus
+            .as_ref()
+            .map(|regulus| regulus.for_job(&metadata.tenant_id, &metadata.job.id));
+        #[cfg_attr(not(feature = "nlp"), allow(unused_variables))]
+        let readable = redaction::readable_transcript(
+            &self.s3,
+            &self.config.storage.bucket,
+            metadata,
+            transcript,
+            redactor.as_ref(),
+        )
+        .await;
+
+        // Run NLP analysis if enabled. Its results quote the transcript, so they come from
+        // the version that reviewers may read.
+        #[cfg(feature = "nlp")]
+        if metadata.config.has_nlp_enabled()
+            && let Some(transcript) = &readable
+        {
+            let job_id = &metadata.job.id;
+            let nlp_results = self.nlp.as_ref().map(|engine| {
+                let nlp_config = NlpProcessorConfig::from(&metadata.config);
+                let processor = TranscriptNlpProcessor::new(engine.clone(), &nlp_config);
+                // CPU-bound, like transcription
+                tokio::task::block_in_place(|| processor.process(transcript, job_id))
+            });
+            if nlp_results.is_none() {
+                tracing::warn!(job_id = %job_id, "NLP requested but unavailable, skipping");
+            }
+
+            if let Some(nlp_results) = nlp_results.filter(|results| results.has_results()) {
+                // Store NLP results in S3
+                let nlp_key = format!("jobs/{}/nlp.json", job_id);
+                self.put_json(&nlp_key, serde_json::to_vec(&nlp_results)?)
+                    .await?;
+
+                tracing::info!(
+                    job_id = %job_id,
+                    sentiment = metadata.config.extract_sentiment,
+                    entities = metadata.config.extract_entities,
+                    topics = metadata.config.extract_topics,
+                    summary = metadata.config.summarize,
+                    "NLP analysis complete"
+                );
+                metadata.s3_nlp_key = Some(nlp_key);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Try one pending redaction again, if one is due. Returns whether there was one.
+    async fn retry_redaction(&self, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        if self.regulus.is_none() {
+            return Ok(false);
+        }
+        let Some(job_id) = self.redaction_retries.claim(now).await? else {
+            return Ok(false);
+        };
+        match self.redact_again(&job_id).await {
+            Ok(Some(attempts)) => self.redaction_retries.schedule(&job_id, attempts).await?,
+            Ok(None) => self.redaction_retries.remove(&job_id).await?,
+            // The job stays claimed and is due again when the claim runs out.
+            Err(e) => tracing::error!(job_id = %job_id, error = %e, "Failed to retry redaction"),
+        }
+        Ok(true)
+    }
+
+    /// Returns the number of failed attempts if the job needs another one.
+    async fn redact_again(&self, job_id: &str) -> anyhow::Result<Option<u32>> {
+        let metadata_key = format!("jobs/{job_id}/metadata.json");
+        let Some(metadata) = self.find_object(&metadata_key).await? else {
+            self.remove_derived(job_id).await?;
+            return Ok(None);
+        };
+        let mut metadata: JobMetadata = serde_json::from_slice(&metadata)?;
+        if metadata.job.redaction != Some(RedactionStatus::Pending) {
+            return Ok(None);
+        }
+
+        let transcript = self
+            .find_object(&format!("jobs/{job_id}/transcript.json"))
+            .await?
+            .filter(|body| metadata.original_sha256 == Some(redaction::sha256(body)))
+            .and_then(|body| serde_json::from_slice(&body).ok());
+        let Some(transcript) = transcript else {
+            redaction::record_failure(&mut metadata, &RedactError::OriginalChanged);
+            return self.store_outcome(&metadata).await;
+        };
+        // An NLP error does not undo the redaction.
+        if let Err(e) = self.derive_readable(&mut metadata, &transcript).await {
+            tracing::error!(job_id = %job_id, error = %e, "Failed to store NLP results");
+        }
+        self.store_outcome(&metadata).await
+    }
+
+    /// Returns the number of failed attempts if the job needs another one.
+    async fn store_outcome(&self, metadata: &JobMetadata) -> anyhow::Result<Option<u32>> {
+        let job_id = &metadata.job.id;
+        let key = format!("jobs/{job_id}/metadata.json");
+        // The job may have been deleted during the attempt. The check and the write are two
+        // requests, so a deletion between them can still leave objects behind.
+        if self.find_object(&key).await?.is_none() {
+            self.remove_derived(job_id).await?;
+            return Ok(None);
+        }
+        self.put_json(&key, serde_json::to_vec(metadata)?).await?;
+
+        let pending = metadata.job.redaction == Some(RedactionStatus::Pending);
+        Ok(pending.then_some(metadata.redaction_attempts))
+    }
+
+    /// Remove what an attempt may have stored for a job that is deleted now.
+    async fn remove_derived(&self, job_id: &str) -> anyhow::Result<()> {
+        for name in ["transcript.redacted.json", "nlp.json"] {
+            self.s3
+                .delete_object()
+                .bucket(&self.config.storage.bucket)
+                .key(format!("jobs/{job_id}/{name}"))
+                .send()
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn put_json(&self, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
+        self.s3
+            .put_object()
+            .bucket(&self.config.storage.bucket)
+            .key(key)
+            .body(ByteStream::from(body))
+            .content_type("application/json")
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    /// Get an object, or `None` if it does not exist.
+    async fn find_object(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let response = self
+            .s3
+            .get_object()
+            .bucket(&self.config.storage.bucket)
+            .key(key)
+            .send()
+            .await;
+        match response {
+            Ok(object) => Ok(Some(object.body.collect().await?.to_vec())),
+            // Only S3's own answer counts: a 404 from a proxy must not pass for a deleted job.
+            Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Download audio from S3 or URL
@@ -464,3 +586,6 @@ fn load_nlp_engine(config: &NlpEngineConfig) -> Option<Arc<NlpEngine>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

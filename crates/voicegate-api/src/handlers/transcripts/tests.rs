@@ -149,6 +149,8 @@ async fn missing_redaction_never_falls_back_to_the_original() {
     for (redaction, enabled, reason) in [
         (Some(RedactionStatus::Pending), true, "regulus timed out"),
         (Some(RedactionStatus::Pending), false, "regulus timed out"),
+        (Some(RedactionStatus::Failed), true, "regulus timed out"),
+        (Some(RedactionStatus::Failed), false, "regulus timed out"),
         (None, true, "redaction was off in the worker"),
     ] {
         let base = api(redaction, enabled).await;

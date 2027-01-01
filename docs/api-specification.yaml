@@ -322,7 +322,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Job not yet completed, or redaction is pending
+          description: Job not yet completed, or redaction is pending or failed
 
   /vocabularies:
     post:
@@ -597,11 +597,40 @@ components:
           description: Detailed error information
         redaction:
           type: string
-          enum: [pending, completed]
-          description: State of the redacted transcript. Absent if redaction was off when the job ran.
+          enum: [pending, completed, failed]
+          description: |
+            State of the redacted transcript. Absent if redaction was off when the job ran.
+            `pending` will be tried again; `failed` will not.
         redaction_detail:
           type: string
-          description: Why redaction is pending
+          description: Why the last attempt failed, if redaction is pending or failed
+        redaction_record:
+          type: object
+          description: Evidence of the redaction, if it completed
+          required: [redactions, sha256]
+          properties:
+            redactions:
+              type: object
+              description: Number of matches by regulus pattern name
+              additionalProperties:
+                type: integer
+              example:
+                IBAN: 1
+            audit:
+              type: object
+              description: |
+                The event on regulus's audit trail. Absent if regulus recorded none.
+              required: [chain_index, event_hash]
+              properties:
+                chain_index:
+                  type: integer
+                event_hash:
+                  type: string
+                prev_event_hash:
+                  type: string
+            sha256:
+              type: string
+              description: SHA-256 of the stored redacted transcript
 
     Transcript:
       type: object

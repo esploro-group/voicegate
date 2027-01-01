@@ -8,7 +8,7 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use serde_json::{Value, json};
 
 use super::regulus::CheckResponse;
-use super::{RedactError, RedactedSegment, Redactor, Segment};
+use super::{RedactError, Redaction, Redactor, Segment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -16,6 +16,10 @@ pub enum Mode {
     ServerError,
     WrongLength,
     TimesOut,
+}
+
+pub fn audit() -> Value {
+    json!({"chain_index": 7, "event_hash": "ab12", "prev_event_hash": "cd34"})
 }
 
 /// Replaces the given values wherever they appear.
@@ -51,7 +55,12 @@ impl Stub {
         if self.mode == Mode::WrongLength {
             redacted.pop();
         }
-        json!({"decision": "allow", "texts": redacted, "redactions": counts})
+        // Without matches there is no audit event, and the field is left out.
+        let mut answer = json!({"decision": "allow", "texts": redacted, "redactions": counts});
+        if !counts.is_empty() {
+            answer["audit"] = audit();
+        }
+        answer
     }
 
     /// Serve the stub at `/v1/check`, for testing the real client. Returns the base URL.
@@ -87,7 +96,7 @@ pub async fn serve(router: Router) -> String {
 }
 
 impl Redactor for Stub {
-    async fn redact(&self, segments: &[Segment]) -> Result<Vec<RedactedSegment>, RedactError> {
+    async fn redact(&self, segments: &[Segment]) -> Result<Redaction, RedactError> {
         match self.mode {
             Mode::ServerError => return Err(RedactError::Status(500)),
             Mode::TimesOut => return Err(RedactError::Timeout),
@@ -96,6 +105,6 @@ impl Redactor for Stub {
         let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
         serde_json::from_value::<CheckResponse>(self.check(&texts))
             .unwrap()
-            .into_segments()
+            .into_redaction()
     }
 }

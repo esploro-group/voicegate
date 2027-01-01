@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::put};
 use serde_json::{Value, json};
-use voicegate_common::{JobType, Monologue, RedactionConfig};
+use voicegate_common::{Job, JobConfig, JobSubmitRequest, JobType, Monologue, RedactionConfig};
 
-use super::stub::{Mode, Stub, serve};
+use super::stub::{Mode, Stub, audit, serve};
 use super::*;
 
 const CARD: &str = "4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1";
@@ -45,11 +45,22 @@ fn call() -> Transcript {
     t
 }
 
-fn job() -> Job {
+fn metadata() -> JobMetadata {
+    let request: JobSubmitRequest = serde_json::from_value(json!({})).unwrap();
     let mut job = Job::new(JobType::Async, None);
     job.id = "job_1".to_string();
     job.complete(60.0);
-    job
+    JobMetadata {
+        job,
+        tenant_id: "desk".to_string(),
+        priority: request.priority,
+        config: JobConfig::from(&request),
+        s3_audio_key: None,
+        s3_transcript_key: None,
+        s3_nlp_key: None,
+        original_sha256: None,
+        redaction_attempts: 0,
+    }
 }
 
 /// Everything about a transcript except the text of its elements
@@ -140,7 +151,8 @@ async fn redacts_every_element_of_a_match_and_keeps_all_timings() {
     let original = call();
     let redacted = redact_transcript(&original, &Stub::new(Mode::Normal, PRIVATE))
         .await
-        .unwrap();
+        .unwrap()
+        .transcript;
 
     assert_eq!(without_values(&redacted), without_values(&original));
     let text = redacted.to_plain_text();
@@ -162,7 +174,10 @@ async fn partly_matched_elements_are_redacted_whole() {
     let redacted = redact_transcript(&original, &Stub::new(Mode::Normal, &[("4111", "ID")]))
         .await
         .unwrap();
-    assert_eq!(redacted.to_plain_text(), "Speaker 0: ref [REDACTED:ID] ok");
+    assert_eq!(
+        redacted.transcript.to_plain_text(),
+        "Speaker 0: ref [REDACTED:ID] ok"
+    );
 }
 
 #[test]
@@ -210,20 +225,30 @@ fn ambiguous_matches_cover_every_possibility() {
 async fn stores_the_redacted_transcript_through_the_real_client() {
     let url = Stub::new(Mode::Normal, PRIVATE).serve().await;
     let (s3, store) = bucket(StatusCode::OK).await;
-    let (original, mut job) = (call(), job());
+    let (original, mut metadata) = (call(), metadata());
 
     let redacted = redact_job(
         &s3,
         "bucket",
-        &mut job,
+        &mut metadata,
         &original,
         &regulus(url, 5_000).for_job("desk", "job_1"),
     )
     .await
     .unwrap();
 
+    let job = &metadata.job;
     assert_eq!(job.redaction, Some(RedactionStatus::Completed));
     assert_eq!(job.redaction_detail, None);
+    assert_eq!(metadata.redaction_attempts, 0);
+    assert_eq!(
+        serde_json::to_value(&job.redaction_record).unwrap(),
+        json!({
+            "redactions": {"CARD_NUMBER": 1, "EMAIL": 1, "IBAN": 1},
+            "audit": audit(),
+            "sha256": sha256(&serde_json::to_vec(&redacted).unwrap()),
+        })
+    );
     let objects = store.objects.lock().unwrap();
     assert_eq!(
         *objects,
@@ -233,6 +258,43 @@ async fn stores_the_redacted_transcript_through_the_real_client() {
         )]
     );
     assert!(!objects[0].1.to_string().contains("WEST"));
+}
+
+#[tokio::test]
+async fn nothing_redacted_is_recorded_without_an_audit_event() {
+    let (s3, _) = bucket(StatusCode::OK).await;
+    let mut metadata = metadata();
+    let stub = Stub::new(Mode::Normal, &[]);
+    redact_job(&s3, "bucket", &mut metadata, &call(), &stub).await;
+    let record = metadata.job.redaction_record.unwrap();
+    assert!(record.redactions.is_empty());
+    assert_eq!(record.audit, None);
+}
+
+#[test]
+fn the_delay_doubles_until_the_attempts_run_out() {
+    let delays: Vec<u64> = (1..).map_while(retry::delay).map(|d| d.as_secs()).collect();
+    assert_eq!(delays, [30, 60, 120, 240, 480, 960, 1920]);
+    assert_eq!(retry::delay(retry::MAX_ATTEMPTS + 1), None);
+}
+
+#[test]
+fn a_job_is_pending_while_attempts_are_left_and_then_failed() {
+    let mut metadata = metadata();
+    for attempt in 1..=retry::MAX_ATTEMPTS {
+        let status = if attempt < retry::MAX_ATTEMPTS {
+            RedactionStatus::Pending
+        } else {
+            RedactionStatus::Failed
+        };
+        record_failure(&mut metadata, &RedactError::Status(500 + attempt as u16));
+        assert_eq!(metadata.redaction_attempts, attempt);
+        assert_eq!(metadata.job.redaction, Some(status));
+    }
+    assert_eq!(
+        metadata.job.redaction_detail.as_deref(),
+        Some("regulus answered with status 508")
+    );
 }
 
 #[tokio::test]
@@ -246,18 +308,19 @@ async fn failures_leave_the_job_pending_and_store_nothing() {
         let regulus = regulus(stub.clone().serve().await, 200);
         let (s3, store) = bucket(StatusCode::OK).await;
 
-        let mut stubbed = job();
+        let mut stubbed = metadata();
         let result = redact_job(&s3, "bucket", &mut stubbed, &call(), &stub).await;
         assert!(result.is_none(), "{mode:?}");
 
-        let mut real = job();
+        let mut real = metadata();
         let client = regulus.for_job("desk", "job_1");
         let result = redact_job(&s3, "bucket", &mut real, &call(), &client).await;
         assert!(result.is_none(), "{mode:?}");
 
-        for job in [stubbed, real] {
+        for JobMetadata { job, .. } in [stubbed, real] {
             assert_eq!(job.redaction, Some(RedactionStatus::Pending));
             assert_eq!(job.redaction_detail.as_deref(), Some(reason));
+            assert_eq!(job.redaction_record, None);
         }
         assert!(store.objects.lock().unwrap().is_empty(), "{mode:?}");
     }
@@ -272,11 +335,12 @@ async fn only_a_stored_redaction_is_readable_while_redaction_is_on() {
         (Some(Stub::new(Mode::ServerError, PRIVATE)), None),
     ] {
         let readable =
-            readable_transcript(&s3, "bucket", &mut job(), &original, stub.as_ref()).await;
+            readable_transcript(&s3, "bucket", &mut metadata(), &original, stub.as_ref()).await;
         assert_eq!(readable.map(|t| t.to_plain_text()), expected);
     }
     let stub = Stub::new(Mode::Normal, PRIVATE);
-    let readable = readable_transcript(&s3, "bucket", &mut job(), &original, Some(&stub)).await;
+    let readable =
+        readable_transcript(&s3, "bucket", &mut metadata(), &original, Some(&stub)).await;
     let text = readable.unwrap().to_plain_text();
     assert!(text.contains("[REDACTED:IBAN]") && !text.contains("WEST"));
 }
@@ -312,14 +376,14 @@ async fn the_client_sends_its_token() {
 #[tokio::test]
 async fn a_failed_write_leaves_the_job_pending() {
     let (s3, _) = bucket(StatusCode::FORBIDDEN).await;
-    let mut job = job();
+    let mut metadata = metadata();
     let stub = Stub::new(Mode::Normal, PRIVATE);
     assert!(
-        redact_job(&s3, "bucket", &mut job, &call(), &stub)
+        redact_job(&s3, "bucket", &mut metadata, &call(), &stub)
             .await
             .is_none()
     );
-    assert_eq!(job.redaction, Some(RedactionStatus::Pending));
+    assert_eq!(metadata.job.redaction, Some(RedactionStatus::Pending));
 }
 
 #[tokio::test]
@@ -331,7 +395,7 @@ async fn unexpected_answers_are_errors() {
         t.monologues = vec![monologue(0, "card 4111")];
         redact_transcript(&t, &regulus(url, 5_000).for_job("desk", "job_1"))
             .await
-            .map(|t| t.to_plain_text())
+            .map(|t| t.transcript.to_plain_text())
     };
     let ok = json!({"decision": "allow", "texts": ["card <CARD_1>"], "redactions": {"CARD": 1}});
     assert_eq!(

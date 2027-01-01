@@ -12,6 +12,10 @@ versions may contain breaking changes.
 - **Transcript redaction through regulus**: a redacted transcript is stored next to the
   original and served by default; failures never fall back to the original (#29).
   Off unless `VOICEGATE_REGULUS_URL` is set. See `docs/integrations/regulus.md`.
+- **Redaction retries and evidence**: a failed redaction is tried again with backoff and is
+  `failed` after the last attempt. A completed one records its match counts, regulus's audit
+  reference and the redacted version's SHA-256 on the job. The original's SHA-256 is kept in
+  the job's `metadata.json` (#29).
 
 - **closegate sign-off**: job deletion goes through closegate's POST /gate/tool-call (fail closed), with held deletions waiting for a second person (#30)
 

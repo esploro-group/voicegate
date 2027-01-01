@@ -10,9 +10,9 @@ restart the API and the worker:
 | `VOICEGATE_REGULUS_TIMEOUT_MS` | Worker | Time limit for one transcript. Default `10000`. |
 | `VOICEGATE_REGULUS_TOKEN` | Worker | Bearer token of that server, if it needs one. |
 
-**Card numbers are not redacted yet.** Regulus's `POST /v1/check` has no card
-pattern today
-([regulus#416](https://github.com/esploro-group/regulus/issues/416)). See
+**Card numbers need a regulus build that includes
+[regulus#446](https://github.com/esploro-group/regulus/pull/446).** An older one
+completes the redaction and leaves card numbers in the text. See
 [Limits](#limits).
 
 Regulus itself serves plain HTTP, so put a TLS proxy in front of it if the
@@ -32,12 +32,23 @@ number spread over several elements is redacted in all of them. Timings,
 confidence and speakers do not change. Regulus reports no positions, so if a
 match could be in more than one place, voicegate redacts all of them.
 
-`GET /jobs/{id}` shows `redaction` as `completed` or `pending`, and
-`redaction_detail` says why it is pending.
+`GET /jobs/{id}` shows `redaction` as `pending`, `completed` or `failed`. When it
+is completed, `redaction_record` holds the evidence:
+
+| Field | Meaning |
+|---|---|
+| `redactions` | Number of matches by pattern name |
+| `audit` | `chain_index`, `event_hash` and `prev_event_hash` of the event on regulus's audit trail. Absent if nothing matched, unless regulus runs with `--audit-allows`. Then it points to the event for the allowed check, which follows the redaction event. |
+| `sha256` | SHA-256 of `transcript.redacted.json` |
+
+The SHA-256 of the original is stored as `original_sha256` in
+`jobs/<job_id>/metadata.json`, and the API does not return it. The two versions
+differ only in the redacted values, so a reader of the redacted version could use
+that hash to test guesses for a short one, such as a sort code.
 
 ## What is served
 
-| Request | Redaction completed | Pending, or the job ran while redaction was off |
+| Request | Redaction completed | Pending, failed, or the job ran while redaction was off |
 |---|---|---|
 | `GET /jobs/{id}/transcript`, or `?version=redacted` | Redacted version | 409 with the reason |
 | `GET /jobs/{id}/transcript?version=original` | 403 | 403 |
@@ -49,20 +60,45 @@ the policy check in [#28](https://github.com/esploro-group/voicegate/issues/28).
 Until then, only people with access to the bucket can read it. A job keeps these
 rules if redaction is turned off later.
 
-## When redaction is pending
+## When redaction fails
 
-A job is pending if regulus cannot be reached, times out, answers with anything
+An attempt fails if regulus cannot be reached, times out, answers with anything
 but 200 and `allow`, returns a different number of texts, or returns text that
 does not match the transcript, or if the redacted version cannot be stored.
-Nothing is stored in that case. Pending jobs are not retried yet.
+No redacted version is served in that case. `redaction_detail` gives the reason.
+
+- **`pending`** means that the worker will try again. It waits 30 seconds after
+  the first attempt and doubles the wait each time.
+- **`failed`** means that there will be no more attempts. That is after 8 attempts,
+  which take at least an hour, or if the job could not be put in the retry queue.
+  There is no command to redact such a job later yet, so its transcript stays
+  refused.
+
+Workers keep pending jobs in the Redis sorted set `queue:redaction:retries`, so
+retries survive a restart. If Redis loses its data, pending jobs are not tried
+again. Between two transcription jobs, a worker makes at most one retry. If a
+worker stops during a retry, or cannot store its outcome, that attempt does not
+count, and the job is due again after 15 minutes. While `VOICEGATE_REGULUS_URL` is
+not set in the worker, pending jobs wait. NLP results are created when redaction
+completes. The job's webhook is sent after transcription and does not wait for
+redaction.
 
 ## Limits
 
-- Regulus decides what is personal data. Today `POST /v1/check` looks for IBANs,
-  BICs, UK National Insurance numbers, sort codes, account numbers and postcodes,
-  and email addresses, in their usual written form. It does not look for card
-  numbers, phone numbers, dates of birth or numbers written as words. `completed`
-  means that regulus checked the transcript, not that it is free of personal data.
+- Regulus decides what is personal data. Today `POST /v1/check` looks for payment
+  card numbers, IBANs, BICs, UK National Insurance numbers, sort codes, account
+  numbers and postcodes, and email addresses, in their usual written form. It does
+  not look for phone numbers, dates of birth or numbers written as words.
+  `completed` means that regulus checked the transcript, not that it is free of
+  personal data.
+- A card number is found if its digits are together, in groups of 4-4-4-4 or
+  4-6-5, or single digits, with the same space or hyphen throughout. Single digits
+  are missed if others come directly before or after them, such as an expiry date
+  read out the same way, or if there are commas between them. Groups are usually
+  missed if another group of four digits, such as a year, comes directly before
+  them. About one in ten other numbers of 13 to 19 digits is redacted as a card
+  number too. See
+  [regulus's pattern table](https://github.com/esploro-group/regulus/blob/main/documentation/docs/plugins/privacy.md#what-each-built-in-pattern-matches).
 - If regulus runs without its privacy plugin, it allows the text unchanged, and
   voicegate cannot tell that from a transcript without personal data.
 - Text is split after `.`, `?` and `!` elements. Whisper keeps punctuation inside
