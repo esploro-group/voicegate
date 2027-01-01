@@ -12,6 +12,7 @@ voicegate-common = { path = "../voicegate-common" }
 
 # Async runtime
 tokio = { version = "1.43", features = ["fs", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls"], default-features = false }
