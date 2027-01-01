@@ -9,6 +9,10 @@ versions may contain breaking changes.
 
 ### Added
 
+- **Transcript redaction through regulus**: a redacted transcript is stored next to the
+  original and served by default; failures never fall back to the original (#29).
+  Off unless `VOICEGATE_REGULUS_URL` is set. See `docs/integrations/regulus.md`.
+
 - **closegate sign-off**: job deletion goes through closegate's POST /gate/tool-call (fail closed), with held deletions waiting for a second person (#30)
 
 - **voicegate-mcp**: read-only MCP tools (list_jobs, get_job, get_transcript) for agents, documented to run behind mpl-proxy (#36)

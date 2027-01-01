@@ -1,9 +1,10 @@
 # Read Voicegate jobs through mpl
 
-**Transcripts are unredacted.** Until [#29](https://github.com/esploro-group/voicegate/issues/29)
-lands, both formats return `{"redacted":false,"transcript":...}`. The transcript
-is the text or JSON returned by the REST API. Asking for `version: "redacted"`
-returns an error without fetching the original.
+**Treat transcripts as unredacted.** Both formats return
+`{"redacted":false,"transcript":...}`. The transcript is the text or JSON
+returned by the REST API. That is the redacted version when
+[redaction](regulus.md) is on, but this server does not report it yet. Asking
+for `version: "redacted"` returns an error without fetching the original.
 
 Keep the client, proxy, server and records inside the deployment. Anyone who
 can connect to the server can use its service key. Use an isolated network

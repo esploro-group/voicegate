@@ -16,6 +16,10 @@ pub struct AppConfig {
 
     /// ASR configuration
     pub asr: AsrConfig,
+
+    /// Transcript redaction
+    #[serde(default)]
+    pub redaction: RedactionConfig,
 }
 
 /// Server configuration
@@ -128,6 +132,40 @@ impl Default for RedisConfig {
     }
 }
 
+/// Transcript redaction configuration (`[redaction]`)
+///
+/// The worker and the API must agree: the worker creates redacted transcripts, and the API
+/// refuses to serve an original while redaction is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactionConfig {
+    /// Base URL of the firm's regulus control plane. Redaction is on when this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regulus_url: Option<String>,
+
+    /// Time limit for redacting one transcript
+    #[serde(default = "default_redaction_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_redaction_timeout_ms() -> u64 {
+    10_000
+}
+
+impl RedactionConfig {
+    pub fn enabled(&self) -> bool {
+        self.regulus_url.is_some()
+    }
+}
+
+impl Default for RedactionConfig {
+    fn default() -> Self {
+        Self {
+            regulus_url: None,
+            timeout_ms: default_redaction_timeout_ms(),
+        }
+    }
+}
+
 /// Which ASR engine the worker runs.
 ///
 /// The worker builds exactly the engine named here. It never switches to another
@@ -224,6 +262,14 @@ impl AppConfig {
         if let Some(v) = get("VOICEGATE_S3_PATH_STYLE") {
             self.storage.path_style =
                 matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Some(url) = get("VOICEGATE_REGULUS_URL") {
+            self.redaction.regulus_url = Some(url);
+        }
+        if let Some(ms) = get("VOICEGATE_REGULUS_TIMEOUT_MS") {
+            self.redaction.timeout_ms = ms
+                .parse()
+                .map_err(|_| ConfigError::InvalidValue("VOICEGATE_REGULUS_TIMEOUT_MS", ms))?;
         }
         let lookup = |key: &str| get(key);
         self.asr.apply_overrides_from(lookup)
@@ -488,10 +534,13 @@ mod env_override_tests {
             ("VOICEGATE_S3_PATH_STYLE", "true"),
             ("VOICEGATE_PORT", "9000"),
             ("VOICEGATE_ASR_ENGINE", "tinyasr"),
+            ("VOICEGATE_REGULUS_URL", "http://regulus:8787"),
+            ("VOICEGATE_REGULUS_TIMEOUT_MS", "500"),
         ]
         .into_iter()
         .collect();
         let mut c = AppConfig::default();
+        assert!(!c.redaction.enabled());
         c.apply_overrides_from(|k| env.get(k).map(|v| v.to_string()))
             .unwrap();
         assert_eq!(c.redis.url, "redis://redis:6379");
@@ -499,6 +548,8 @@ mod env_override_tests {
         assert_eq!(c.storage.endpoint.as_deref(), Some("http://s3:7070"));
         assert!(c.storage.path_style);
         assert_eq!(c.server.port, 9000);
+        assert!(c.redaction.enabled());
+        assert_eq!(c.redaction.timeout_ms, 500);
     }
 
     #[test]

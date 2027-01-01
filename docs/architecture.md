@@ -482,6 +482,7 @@ s3://voicegate-data/
 │           ├── metadata.json    # Job config, status
 │           ├── input.{ext}      # Original audio
 │           ├── transcript.json  # JSON transcript
+│           ├── transcript.redacted.json  # Redacted transcript, if redaction is on
 │           └── transcript.txt   # Plain text
 ├── vocabularies/
 │   └── {tenant_id}/

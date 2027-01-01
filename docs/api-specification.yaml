@@ -196,6 +196,10 @@ paths:
         a `source` object in both JSON formats. Plain text includes a final
         source line only when `from` or `to` is supplied. This line gives the
         job ID, window and first eight hex digits of the transcript hash.
+
+        While redaction is on, the redacted version is served by default and the
+        original is refused. If there is no redacted version yet, the response is
+        409 with the reason. The original is never served in its place.
       operationId: getTranscript
       parameters:
         - $ref: '#/components/parameters/JobId'
@@ -215,6 +219,14 @@ paths:
             format: double
             minimum: 0
             exclusiveMinimum: true
+        - name: version
+          in: query
+          description: |
+            Stored version to read. Defaults to `redacted` while redaction is on,
+            and to `original` otherwise.
+          schema:
+            type: string
+            enum: [original, redacted]
         - name: Accept
           in: header
           schema:
@@ -244,10 +256,20 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Redaction is on and the original was requested
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Job not yet completed
+          description: Job not yet completed, or the requested version does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /jobs/{id}/captions:
     get:
@@ -259,6 +281,8 @@ paths:
         Use the Accept header to specify format:
         - `application/x-subrip` - SRT format (default)
         - `text/vtt` - WebVTT format
+
+        While redaction is on, captions come from the redacted transcript.
       operationId: getCaptions
       parameters:
         - $ref: '#/components/parameters/JobId'
@@ -298,7 +322,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Job not yet completed
+          description: Job not yet completed, or redaction is pending
 
   /vocabularies:
     post:
@@ -571,6 +595,13 @@ components:
         failure_detail:
           type: string
           description: Detailed error information
+        redaction:
+          type: string
+          enum: [pending, completed]
+          description: State of the redacted transcript. Absent if redaction was off when the job ran.
+        redaction_detail:
+          type: string
+          description: Why redaction is pending
 
     Transcript:
       type: object
@@ -606,11 +637,11 @@ components:
         transcript_sha256:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: SHA-256 of the exact bytes of the full stored transcript.json, including whitespace.
+          description: SHA-256 of the exact bytes of the full stored transcript in this version, including whitespace.
         version:
           type: string
           enum: [original, redacted]
-          description: The stored version used for this response. Currently always original.
+          description: The stored version used for this response.
 
     Monologue:
       type: object

@@ -142,6 +142,8 @@ All settings come from `.env`. The table shows which service reads each one.
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT_URL_S3` | api, worker (set by compose from `S3_*`) | yes, by the AWS SDK |
 | `VOICEGATE_ASR_ENGINE`, `VOICEGATE_TINYASR_MODEL_DIR`, `VOICEGATE_TINYASR_LANGUAGES` | worker | with the tinyasr engine |
 | `VOICEGATE_REDIS_URL`, `VOICEGATE_S3_BUCKET`, `VOICEGATE_S3_REGION`, `VOICEGATE_S3_ENDPOINT`, `VOICEGATE_S3_PATH_STYLE` | api, worker | yes |
+| `VOICEGATE_REGULUS_URL`, `VOICEGATE_REGULUS_TIMEOUT_MS` | api, worker | yes |
+| `VOICEGATE_REGULUS_TOKEN` | worker | yes |
 | `VOICEGATE_HOST`, `VOICEGATE_PORT` | api | yes |
 | `VOICEGATE_DEV_API_KEY` | dev-seed (local only) | yes |
 
