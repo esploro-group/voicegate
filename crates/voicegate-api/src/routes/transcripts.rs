@@ -16,7 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::handlers::transcripts::{self, StoredTranscript};
+use crate::handlers::transcripts::{self, StoredTranscript, TranscriptVersion};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
 use voicegate_common::{ApiError, Transcript, VoicegateError, content_types};
@@ -38,6 +38,7 @@ pub struct CaptionsQuery {
 struct TranscriptQuery {
     from: Option<f64>,
     to: Option<f64>,
+    version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +67,7 @@ fn transcript_error(error: VoicegateError) -> (StatusCode, Json<ApiError>) {
     let status = match error {
         VoicegateError::NotFound(_) => StatusCode::NOT_FOUND,
         VoicegateError::Conflict(_) => StatusCode::CONFLICT,
+        VoicegateError::Forbidden(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(error.into()))
@@ -80,6 +82,23 @@ fn invalid_window() -> (StatusCode, Json<ApiError>) {
     )
 }
 
+fn requested_version(
+    query: &TranscriptQuery,
+) -> Result<Option<TranscriptVersion>, (StatusCode, Json<ApiError>)> {
+    let Some(version) = &query.version else {
+        return Ok(None);
+    };
+    let version = TranscriptVersion::parse(version).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::bad_request(
+                "Expected version to be original or redacted",
+            )),
+        )
+    })?;
+    Ok(Some(version))
+}
+
 /// GET /jobs/{id}/transcript - Get transcript
 async fn get_transcript(
     State(state): State<Arc<AppState>>,
@@ -89,13 +108,14 @@ async fn get_transcript(
     query: Result<Query<TranscriptQuery>, QueryRejection>,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
     let Query(query) = query.map_err(|_| invalid_window())?;
+    let version = requested_version(&query)?;
     // Determine output format from Accept header
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or(content_types::TRANSCRIPT_JSON);
 
-    let stored = transcripts::get_transcript(&state, &user.tenant_id, &job_id)
+    let stored = transcripts::get_transcript(&state, &user.tenant_id, &job_id, version)
         .await
         .map_err(transcript_error)?;
     transcript_response(&job_id, stored, query, accept)
@@ -140,8 +160,7 @@ fn transcript_response(
         job_id,
         window: Window { from, to },
         transcript_sha256: format!("{:x}", Sha256::digest(&stored.bytes)),
-        // Only original transcripts are stored until redaction is supported.
-        version: "original",
+        version: stored.version.as_str(),
     };
 
     if plain_text {
@@ -194,7 +213,7 @@ async fn get_captions(
         .and_then(|v| v.to_str().ok())
         .unwrap_or(content_types::SRT);
 
-    let transcript = transcripts::get_transcript(&state, &user.tenant_id, &job_id)
+    let transcript = transcripts::get_transcript(&state, &user.tenant_id, &job_id, None)
         .await
         .and_then(|stored| stored.parse())
         .map_err(transcript_error)?;
@@ -244,6 +263,7 @@ mod transcript_excerpt {
         let stored = StoredTranscript {
             bytes: STORED.into(),
             duration_seconds: Some(5.0),
+            version: TranscriptVersion::Original,
         };
         transcript_response("job_abc", stored, query, accept).into_response()
     }
@@ -305,10 +325,12 @@ mod transcript_excerpt {
         let stored = StoredTranscript {
             bytes: STORED.into(),
             duration_seconds: None,
+            version: TranscriptVersion::Original,
         };
         let query = TranscriptQuery {
             from: Some(3.5),
             to: None,
+            version: None,
         };
         let response = transcript_response("job_abc", stored, query, "text/plain").unwrap();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();

@@ -136,6 +136,16 @@ pub struct InlineVocabulary {
     pub phrases: Vec<String>,
 }
 
+/// State of a job's redacted transcript
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SerdeSerialize, SerdeDeserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionStatus {
+    /// Redaction is on, but there is no redacted transcript yet
+    Pending,
+    /// The redacted transcript is stored next to the original
+    Completed,
+}
+
 /// Transcription job (follows the Rev.ai job API shape)
 #[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize)]
 pub struct Job {
@@ -179,6 +189,14 @@ pub struct Job {
     /// Detailed error information
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
+
+    /// State of the redacted transcript. Absent if redaction was off when the job ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactionStatus>,
+
+    /// Why redaction is pending
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction_detail: Option<String>,
 }
 
 impl Job {
@@ -196,6 +214,8 @@ impl Job {
             metadata: None,
             failure: None,
             failure_detail: None,
+            redaction: None,
+            redaction_detail: None,
         }
     }
 

@@ -31,6 +31,12 @@ path_style = false
 url = "redis://redis:6379"
 pool_size = 10
 
+# [redaction]
+# The firm's regulus control plane. Redaction is on when this is set.
+# Environment: VOICEGATE_REGULUS_URL, VOICEGATE_REGULUS_TIMEOUT_MS.
+# regulus_url = "https://regulus.internal:8787"
+# timeout_ms = 10000
+
 [asr]
 # ASR engine: "tinyasr" (default, CPU) or "whisper" (needs a worker built with
 # the "whisper" cargo feature). Environment: VOICEGATE_ASR_ENGINE.

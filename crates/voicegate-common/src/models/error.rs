@@ -73,6 +73,9 @@ pub enum VoicegateError {
     #[error("Invalid request: {0}")]
     BadRequest(String),
 
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -104,6 +107,7 @@ impl From<VoicegateError> for ApiError {
             VoicegateError::Auth(msg) => ApiError::new("unauthorized", msg),
             VoicegateError::NotFound(msg) => ApiError::new("not_found", msg),
             VoicegateError::BadRequest(msg) => ApiError::new("bad_request", msg),
+            VoicegateError::Forbidden(msg) => ApiError::new("forbidden", msg),
             VoicegateError::Conflict(msg) => ApiError::new("conflict", msg),
             VoicegateError::RateLimited => ApiError::rate_limited(),
             VoicegateError::Storage(msg) => ApiError::new("storage_error", msg),

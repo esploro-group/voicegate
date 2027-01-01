@@ -14,6 +14,7 @@ use crate::audio::AudioProcessor;
 #[cfg(feature = "nlp")]
 use crate::nlp::{NlpEngine, NlpEngineConfig, NlpProcessorConfig, TranscriptNlpProcessor};
 use crate::postprocess::{PostProcessConfig, TranscriptPostProcessor};
+use crate::redaction::{self, Regulus};
 use voicegate_common::{AppConfig, ControlPlaneClient, JobMetadata, VocabularyMetadata};
 
 /// Priority queues to poll (in order)
@@ -38,6 +39,8 @@ pub struct Worker {
     #[cfg(feature = "nlp")]
     nlp: Option<Arc<NlpEngine>>,
     control: ControlPlaneClient,
+    /// Redacts transcripts; `None` when redaction is off
+    regulus: Option<Regulus>,
     running: AtomicBool,
 }
 
@@ -54,6 +57,11 @@ impl Worker {
             "ASR engine ready: {}",
             asr.model_info()
         );
+
+        let regulus = Regulus::new(
+            &config.redaction,
+            std::env::var("VOICEGATE_REGULUS_TOKEN").ok(),
+        )?;
 
         // Initialize the NLP engine. NLP is an optional extra on a job, so transcription
         // carries on without it.
@@ -91,6 +99,7 @@ impl Worker {
             #[cfg(feature = "nlp")]
             nlp,
             control,
+            regulus,
             running: AtomicBool::new(true),
         })
     }
@@ -228,14 +237,31 @@ impl Worker {
         // Update metadata
         metadata.s3_transcript_key = Some(transcript_key);
 
-        // Run NLP analysis if enabled
+        let redactor = self
+            .regulus
+            .as_ref()
+            .map(|regulus| regulus.for_job(&metadata.tenant_id, job_id));
+        #[cfg_attr(not(feature = "nlp"), allow(unused_variables))]
+        let readable = redaction::readable_transcript(
+            &self.s3,
+            &self.config.storage.bucket,
+            &mut metadata.job,
+            &transcript,
+            redactor.as_ref(),
+        )
+        .await;
+
+        // Run NLP analysis if enabled. Its results quote the transcript, so they come from
+        // the version that reviewers may read.
         #[cfg(feature = "nlp")]
-        if metadata.config.has_nlp_enabled() {
+        if metadata.config.has_nlp_enabled()
+            && let Some(transcript) = &readable
+        {
             let nlp_results = self.nlp.as_ref().map(|engine| {
                 let nlp_config = NlpProcessorConfig::from(&metadata.config);
                 let processor = TranscriptNlpProcessor::new(engine.clone(), &nlp_config);
                 // CPU-bound, like transcription
-                tokio::task::block_in_place(|| processor.process(&transcript, job_id))
+                tokio::task::block_in_place(|| processor.process(transcript, job_id))
             });
             if nlp_results.is_none() {
                 tracing::warn!(job_id = %job_id, "NLP requested but unavailable, skipping");

@@ -10,4 +10,5 @@ pub mod metrics;
 #[cfg(feature = "nlp")]
 pub mod nlp;
 pub mod postprocess;
+pub mod redaction;
 pub mod worker;

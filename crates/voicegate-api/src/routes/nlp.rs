@@ -17,9 +17,10 @@ use axum::{
     routing::get,
 };
 
+use crate::handlers::transcripts::TranscriptVersion;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
-use voicegate_common::{ApiError, JobMetadata, NlpResults};
+use voicegate_common::{ApiError, JobMetadata, JobStatus, NlpResults};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -175,6 +176,12 @@ async fn fetch_nlp_results(
                 format!("Job {} not found", job_id),
             )),
         ));
+    }
+
+    // The results quote the transcript, so they follow the same rule.
+    if metadata.job.status == JobStatus::Transcribed {
+        TranscriptVersion::select(None, &metadata.job, state.config.redaction.enabled())
+            .map_err(|e| (StatusCode::CONFLICT, Json(e.into())))?;
     }
 
     // Check if NLP results exist

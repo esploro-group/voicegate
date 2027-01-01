@@ -26,6 +26,9 @@ x-service-env: &service-env
   VOICEGATE_S3_BUCKET: ${VOICEGATE_S3_BUCKET:-voicegate-data}
   VOICEGATE_S3_REGION: ${VOICEGATE_S3_REGION:-us-east-1}
   VOICEGATE_S3_ENDPOINT: http://s3:7070
+  # Empty leaves transcript redaction off (docs/integrations/regulus.md).
+  VOICEGATE_REGULUS_URL: ${VOICEGATE_REGULUS_URL:-}
+  VOICEGATE_REGULUS_TIMEOUT_MS: ${VOICEGATE_REGULUS_TIMEOUT_MS:-}
   AWS_REGION: ${VOICEGATE_S3_REGION:-us-east-1}
   AWS_ENDPOINT_URL_S3: http://s3:7070
   AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-voicegate-local}
@@ -197,6 +200,7 @@ services:
     environment:
       <<: *service-env
       VOICEGATE_WORKER_TYPE: cpu
+      VOICEGATE_REGULUS_TOKEN: ${VOICEGATE_REGULUS_TOKEN:-}
       VOICEGATE_ASR_ENGINE: ${VOICEGATE_ASR_ENGINE:-tinyasr}
       VOICEGATE_TINYASR_MODEL_DIR: /models/tinyasr
       VOICEGATE_TINYASR_LANGUAGES: ${VOICEGATE_TINYASR_LANGUAGES:-en}

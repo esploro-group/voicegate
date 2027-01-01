@@ -21,15 +21,15 @@ use voicegate_common::{
     ControlPlaneClient, Job, JobConfig, JobMetadata, JobSubmitRequest, JobType,
 };
 
-async fn serve(router: Router) -> String {
+pub(crate) async fn serve(router: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     url
 }
 
-// AppState opens a Redis connection, but deletion never queues work.
-async fn idle_queue() -> redis::aio::ConnectionManager {
+// AppState opens a Redis connection, but the routes under test never queue work.
+pub(crate) async fn idle_queue() -> redis::aio::ConnectionManager {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client =
         redis::Client::open(format!("redis://{}", listener.local_addr().unwrap())).unwrap();
