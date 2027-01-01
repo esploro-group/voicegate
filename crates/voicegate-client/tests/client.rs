@@ -322,6 +322,55 @@ async fn submit_file_posts_the_file_as_multipart() {
 }
 
 #[tokio::test]
+async fn submit_file_streams_the_complete_multi_chunk_payload() {
+    let stub = Stub::start(vec![Reply::json(json!(job(
+        "job_streamed",
+        JobStatus::InProgress
+    )))])
+    .await;
+
+    let path = std::env::temp_dir().join(format!(
+        "voicegate-client-stream-test-{}.wav",
+        std::process::id()
+    ));
+    let payload: Vec<u8> = (0..256 * 1024 + 23)
+        .map(|index| ((index + index / 256) % 251) as u8)
+        .collect();
+    std::fs::write(&path, &payload).expect("write synthetic test payload");
+
+    let result = stub
+        .client()
+        .submit_file(&path, TranscribeOptions::default())
+        .await;
+    std::fs::remove_file(&path).expect("remove test payload");
+    assert_eq!(result.expect("submit file").id, "job_streamed");
+
+    let request = stub.only_request();
+    let boundary = request
+        .header("content-type")
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("multipart boundary");
+    let header_end = request
+        .body
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("end of media headers");
+    let closing = format!("\r\n--{boundary}--\r\n");
+    let received = request.body[header_end + 4..]
+        .strip_suffix(closing.as_bytes())
+        .expect("closing multipart boundary");
+    assert_eq!(received.len(), payload.len());
+    assert!(
+        received == payload,
+        "multipart media bytes differ from the file"
+    );
+    assert_eq!(
+        request.header("content-length"),
+        request.body.len().to_string()
+    );
+}
+
+#[tokio::test]
 async fn get_job_requests_one_job() {
     let stub = Stub::start(vec![Reply::json(json!(job(
         "job_3",

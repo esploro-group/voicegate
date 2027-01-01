@@ -42,6 +42,9 @@ versions may contain breaking changes.
 
 ### Changed
 
+- **voicegate-client** streams file uploads from disk without loading the entire file
+  into memory (#54).
+
 - **Usage accounting**: the control plane records audio hours per tenant, engine and model; cost, balances, plans and the free-tier reset are removed (breaking: /account shape) (#23)
   - `GET /account` returns `email` and `usage` (`total_duration_seconds`,
     `job_count`, `by_model` per engine, model id and model revision). The

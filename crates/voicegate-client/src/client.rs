@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::{Client, multipart};
 use thiserror::Error;
+use tokio_util::io::ReaderStream;
 use voicegate_common::{Account, Job, JobStatus, Transcript};
 
 /// Client error types
@@ -152,13 +153,14 @@ impl VoicegateClient {
         self.handle_response(response).await
     }
 
-    /// Submit a transcription job from file
+    /// Submit a transcription job by streaming a file from disk.
     pub async fn submit_file(
         &self,
         file_path: &Path,
         options: TranscribeOptions,
     ) -> Result<Job, ClientError> {
-        let file_content = tokio::fs::read(file_path).await?;
+        let file = tokio::fs::File::open(file_path).await?;
+        let file_len = file.metadata().await?.len();
         let filename = file_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -166,7 +168,8 @@ impl VoicegateClient {
             .to_string();
 
         let mime_type = self.infer_mime_type(&filename);
-        let file_part = multipart::Part::bytes(file_content)
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+        let file_part = multipart::Part::stream_with_length(body, file_len)
             .file_name(filename)
             .mime_str(&mime_type)
             .map_err(|e| ClientError::Api(e.to_string()))?;
