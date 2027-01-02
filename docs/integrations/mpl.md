@@ -1,10 +1,12 @@
 # Read Voicegate jobs through mpl
 
-**Treat transcripts as unredacted.** Both formats return
-`{"redacted":false,"transcript":...}`. The transcript is the text or JSON
-returned by the REST API. That is the redacted version when
-[redaction](regulus.md) is on, but this server does not report it yet. Asking
-for `version: "redacted"` returns an error without fetching the original.
+**Check `redacted` on every transcript response.** Both formats return
+`{"redacted":true|false,"transcript":...}` based on `source.version` from the
+REST API JSON response (`"redacted"` sets `redacted` to `true`, `"original"`
+sets it to `false`, and a missing or unknown version returns an error).
+Passing `version: "redacted"` requires the redacted transcript via
+`?version=redacted` and fails on HTTP `409` if [redaction](regulus.md) is off,
+pending, or failed.
 
 Keep the client, proxy, server and records inside the deployment. Anyone who
 can connect to the server can use its service key. Use an isolated network
@@ -68,8 +70,11 @@ private.
    `2026-01-01T00:00:00Z`) filters the first page of up to 100 entries
    before the limit is applied. This is not a full historical search.
 3. Use a synthetic job ID with `get_job` and then call `get_transcript` with
-   `{"job_id":"job_demo","format":"text"}` or use `"json"`. Check that
-   `redacted` is false. Missing jobs produce a tool error.
+   `{"job_id":"job_demo","format":"text"}`, `"json"`, or
+   `"version":"redacted"`. Check that `redacted` matches whether
+   [redaction](regulus.md) is active (`true` for redacted transcripts,
+   `false` for original ones). Missing jobs or unready redacted transcripts
+   produce a tool error.
 4. Find the new JSON file for the call in `./proofs` and run
    `mpl verify-record ./proofs/<filename>.json` with its actual filename.
    This checks the record's integrity, not whether the transcript is safe to share.

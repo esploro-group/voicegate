@@ -17,6 +17,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use voicegate_common::{ApiError, Transcript as ApiTranscript};
 
 #[derive(Clone)]
 struct Voicegate {
@@ -66,7 +67,7 @@ enum Version {
 struct Transcript {
     job_id: String,
     format: Format,
-    /// Redacted transcripts are unavailable until Voicegate #29.
+    /// Pass "redacted" to require a redacted transcript; omit for the API default.
     version: Option<Version>,
 }
 
@@ -111,7 +112,7 @@ impl Voicegate {
     }
 }
 
-// Never relay upstream error bodies, which may include sensitive details.
+// Never relay raw upstream error bodies; surface only safe Conflict ApiError messages.
 async fn read(request: RequestBuilder) -> Result<Response, String> {
     let response = request
         .send()
@@ -119,6 +120,18 @@ async fn read(request: RequestBuilder) -> Result<Response, String> {
         .map_err(|_| "Voicegate request failed")?;
     match response.status() {
         StatusCode::NOT_FOUND => Err("Job or transcript not found".into()),
+        StatusCode::CONFLICT => {
+            let message = response
+                .json::<ApiError>()
+                .await
+                .ok()
+                .map(|err| err.message)
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!("Voicegate returned HTTP {}", StatusCode::CONFLICT.as_u16())
+                });
+            Err(message)
+        }
         status if status.is_success() => Ok(response),
         status => Err(format!("Voicegate returned HTTP {}", status.as_u16())),
     }
@@ -172,37 +185,42 @@ impl Voicegate {
     }
 
     #[tool(
-        description = "Read raw, unredacted call text or JSON. May contain sensitive information. Redaction is not available.",
+        description = "Read call text or JSON. Sets redacted from the API source.version field; pass version \"redacted\" to request redacted output.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn get_transcript(
         &self,
         Parameters(args): Parameters<Transcript>,
     ) -> Result<CallToolResult, String> {
-        if args.version.is_some() {
-            return Err("Redacted transcripts are unavailable. No transcript returned.".into());
-        }
         let mut url = self.job_url(&args.job_id)?;
         url.path_segments_mut().unwrap().push("transcript");
-        let accept = match args.format {
-            Format::Text => "text/plain",
-            Format::Json => "application/json",
+        let mut request = self
+            .http
+            .get(url)
+            .header(header::ACCEPT, "application/json");
+        if matches!(args.version, Some(Version::Redacted)) {
+            request = request.query(&[("version", "redacted")]);
+        }
+        let response = read(request).await?;
+        let body = response
+            .json::<Value>()
+            .await
+            .map_err(|_| "Invalid transcript JSON")?;
+        let redacted = match body.pointer("/source/version").and_then(Value::as_str) {
+            Some("redacted") => true,
+            Some("original") => false,
+            _ => return Err("Unknown transcript version. No transcript returned.".into()),
         };
-        let response = read(self.http.get(url).header(header::ACCEPT, accept)).await?;
         let transcript = match args.format {
-            Format::Text => Value::String(
-                response
-                    .text()
-                    .await
-                    .map_err(|_| "Invalid transcript text")?,
-            ),
-            Format::Json => response
-                .json::<Value>()
-                .await
-                .map_err(|_| "Invalid transcript JSON")?,
+            Format::Text => {
+                let parsed: ApiTranscript =
+                    serde_json::from_value(body).map_err(|_| "Invalid transcript JSON")?;
+                Value::String(parsed.to_plain_text())
+            }
+            Format::Json => body,
         };
         Ok(CallToolResult::structured(
-            json!({"redacted": false, "transcript": transcript}),
+            json!({"redacted": redacted, "transcript": transcript}),
         ))
     }
 }
