@@ -20,6 +20,9 @@ Kubernetes cluster, using the manifests in `deploy/k8s` and the steps in
   S3 or to any S3-compatible endpoint. Credentials come from the standard AWS
   SDK sources: environment variables from a Secret, or a workload identity on
   EKS.
+  The worker writes job metadata with `If-Match`, so that two workers cannot
+  overwrite each other's results. S3 supports this; check that your
+  S3-compatible store does too (see `docs/integrations/regulus.md`).
 - Redis can be the in-cluster `redis.yaml` or a managed Redis in the same
   account.
 

@@ -16,6 +16,10 @@ versions may contain breaking changes.
   `failed` after the last attempt. A completed one records its match counts, regulus's audit
   reference and the redacted version's SHA-256 on the job. The original's SHA-256 is kept in
   the job's `metadata.json` (#29).
+- **Conditional metadata writes**: the worker writes a job's `metadata.json` with `If-Match`
+  on the ETag it read, so a redaction attempt that outlives its claim cannot overwrite a
+  newer result, and it schedules nothing further. Stores that answer `NotImplemented` get
+  plain writes as before (#60).
 
 - **closegate sign-off**: job deletion goes through closegate's POST /gate/tool-call (fail closed), with held deletions waiting for a second person (#30)
 

@@ -17,6 +17,7 @@ use crate::audio::AudioProcessor;
 use crate::nlp::{NlpEngine, NlpEngineConfig, NlpProcessorConfig, TranscriptNlpProcessor};
 use crate::postprocess::{PostProcessConfig, TranscriptPostProcessor};
 use crate::redaction::{self, RedactError, Regulus, RetryQueue};
+use crate::storage::{self, PutError, Versioned};
 use voicegate_common::{
     AppConfig, ControlPlaneClient, JobMetadata, JobStatus, RedactionStatus, Transcript,
     VocabularyMetadata,
@@ -50,7 +51,21 @@ pub struct Worker {
     /// Redacts transcripts; `None` when redaction is off
     regulus: Option<Regulus>,
     redaction_retries: RetryQueue,
+    /// Whether to make metadata writes conditional; off once the store says it cannot
+    conditional_writes: AtomicBool,
     running: AtomicBool,
+}
+
+/// What is left to do for a job after a redaction attempt
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Try again: the job has failed this many attempts.
+    Retry(u32),
+    /// Nothing: the job is redacted, failed or deleted.
+    Done,
+    /// Nothing: another attempt stored its outcome first, and this one was dropped. The queue
+    /// entry is left as it is, because that attempt may have claimed or scheduled it since.
+    Superseded,
 }
 
 impl Worker {
@@ -111,6 +126,7 @@ impl Worker {
             control,
             regulus,
             redaction_retries,
+            conditional_writes: AtomicBool::new(true),
             running: AtomicBool::new(true),
         })
     }
@@ -165,7 +181,7 @@ impl Worker {
 
         // Fetch job metadata from S3
         let metadata_key = format!("jobs/{}/metadata.json", job_id);
-        let mut metadata = self.get_job_metadata(&metadata_key).await?;
+        let (mut metadata, etag) = self.get_job_metadata(&metadata_key).await?;
 
         // Download audio file
         let audio_data = self.download_audio(&metadata).await?;
@@ -265,8 +281,19 @@ impl Worker {
             metadata.job.redaction = Some(RedactionStatus::Failed);
         }
 
-        self.put_json(&metadata_key, serde_json::to_vec(&metadata)?)
-            .await?;
+        // Only if nothing else has written the job since it was read: then that version stands,
+        // and this one is dropped before usage or the webhook report it.
+        let body = serde_json::to_vec(&metadata)?;
+        match self
+            .put_metadata(&metadata_key, body, etag.as_deref())
+            .await
+        {
+            Ok(()) => {}
+            Err(e @ (PutError::PreconditionFailed | PutError::Missing)) => {
+                anyhow::bail!("the result was not stored: the job's metadata changed ({e})")
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         tracing::info!(
             job_id = %job_id,
@@ -386,60 +413,120 @@ impl Worker {
         };
         let job_id = &claim.job_id;
         match self.redact_again(job_id).await {
-            Ok(Some(attempts)) => self.redaction_retries.schedule(job_id, attempts).await?,
-            Ok(None) => self.redaction_retries.remove(&claim).await?,
+            Ok(Next::Retry(attempts)) => self.redaction_retries.schedule(job_id, attempts).await?,
+            Ok(Next::Done) => self.redaction_retries.remove(&claim).await?,
+            Ok(Next::Superseded) => {}
             // The job stays claimed and is due again when the claim runs out.
             Err(e) => tracing::error!(job_id = %job_id, error = %e, "Failed to retry redaction"),
         }
         Ok(true)
     }
 
-    /// Returns the number of failed attempts if the job needs another one.
-    async fn redact_again(&self, job_id: &str) -> anyhow::Result<Option<u32>> {
+    async fn redact_again(&self, job_id: &str) -> anyhow::Result<Next> {
         let metadata_key = format!("jobs/{job_id}/metadata.json");
-        let Some(metadata) = self.find_object(&metadata_key).await? else {
+        let Some(stored) = self.find_object(&metadata_key).await? else {
             self.remove_derived(job_id).await?;
-            return Ok(None);
+            return Ok(Next::Done);
         };
-        let mut metadata: JobMetadata = serde_json::from_slice(&metadata)?;
+        let etag = stored.etag.as_deref();
+        let mut metadata: JobMetadata = serde_json::from_slice(&stored.body)?;
         ensure!(
             metadata.job.status != JobStatus::InProgress,
             "the transcription result is not stored yet"
         );
         if metadata.job.redaction != Some(RedactionStatus::Pending) {
-            return Ok(None);
+            return Ok(Next::Done);
         }
 
         let transcript = self
             .find_object(&format!("jobs/{job_id}/transcript.json"))
             .await?
-            .filter(|body| metadata.original_sha256 == Some(redaction::sha256(body)))
-            .and_then(|body| serde_json::from_slice(&body).ok());
+            .filter(|original| metadata.original_sha256 == Some(redaction::sha256(&original.body)))
+            .and_then(|original| serde_json::from_slice(&original.body).ok());
         let Some(transcript) = transcript else {
             redaction::record_failure(&mut metadata, &RedactError::OriginalChanged);
-            return self.store_outcome(&metadata).await;
+            return self.store_outcome(&metadata, etag).await;
         };
         // An NLP error does not undo the redaction.
         if let Err(e) = self.derive_readable(&mut metadata, &transcript).await {
             tracing::error!(job_id = %job_id, error = %e, "Failed to store NLP results");
         }
-        self.store_outcome(&metadata).await
+        self.store_outcome(&metadata, etag).await
     }
 
-    /// Returns the number of failed attempts if the job needs another one.
-    async fn store_outcome(&self, metadata: &JobMetadata) -> anyhow::Result<Option<u32>> {
+    /// Store the outcome of an attempt on a job whose metadata was read with `etag`.
+    async fn store_outcome(
+        &self,
+        metadata: &JobMetadata,
+        etag: Option<&str>,
+    ) -> anyhow::Result<Next> {
         let job_id = &metadata.job.id;
         let key = format!("jobs/{job_id}/metadata.json");
-        // The job may have been deleted during the attempt. The check and the write are two
-        // requests, so a deletion between them can still leave objects behind.
-        if self.find_object(&key).await?.is_none() {
-            self.remove_derived(job_id).await?;
-            return Ok(None);
+        match self
+            .put_metadata(&key, serde_json::to_vec(metadata)?, etag)
+            .await
+        {
+            Ok(()) => {}
+            // The job was deleted during the attempt.
+            Err(PutError::Missing) => {
+                self.remove_derived(job_id).await?;
+                return Ok(Next::Done);
+            }
+            Err(PutError::PreconditionFailed) => {
+                // Some stores answer a conditional write to a deleted object this way.
+                if self.find_object(&key).await?.is_none() {
+                    self.remove_derived(job_id).await?;
+                    return Ok(Next::Done);
+                }
+                tracing::warn!(
+                    job_id = %job_id,
+                    "The job changed during this redaction attempt; its outcome was dropped"
+                );
+                return Ok(Next::Superseded);
+            }
+            Err(e) => return Err(e.into()),
         }
-        self.put_json(&key, serde_json::to_vec(metadata)?).await?;
 
-        let pending = metadata.job.redaction == Some(RedactionStatus::Pending);
-        Ok(pending.then_some(metadata.redaction_attempts))
+        Ok(match metadata.job.redaction {
+            Some(RedactionStatus::Pending) => Next::Retry(metadata.redaction_attempts),
+            _ => Next::Done,
+        })
+    }
+
+    /// Store a job's metadata only if it still has the `etag` it was read with.
+    ///
+    /// Without an ETag, or on a store that does not support conditional writes, this checks
+    /// that the job still exists and then writes, as the worker did before it used
+    /// conditional writes. The check and the write are two requests there, so a deletion or
+    /// another worker's write between them is not noticed.
+    async fn put_metadata(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        etag: Option<&str>,
+    ) -> Result<(), PutError> {
+        let bucket = &self.config.storage.bucket;
+        match etag {
+            Some(etag) if self.conditional_writes.load(Ordering::Relaxed) => {
+                match storage::put_if_match(&self.s3, bucket, key, body.clone(), etag).await {
+                    Err(PutError::Unsupported) => {
+                        if self.conditional_writes.swap(false, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "The object store does not support conditional writes; job \
+                                 metadata is written without them"
+                            );
+                        }
+                    }
+                    result => return result,
+                }
+            }
+            Some(_) => {}
+            None => tracing::warn!(key, "The object store sent no ETag; writing without one"),
+        }
+        if self.find_object(key).await?.is_none() {
+            return Err(PutError::Missing);
+        }
+        Ok(self.put_json(key, body).await?)
     }
 
     /// Remove what an attempt may have stored for a job that is deleted now.
@@ -467,21 +554,9 @@ impl Worker {
         Ok(())
     }
 
-    /// Get an object, or `None` if it does not exist.
-    async fn find_object(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let response = self
-            .s3
-            .get_object()
-            .bucket(&self.config.storage.bucket)
-            .key(key)
-            .send()
-            .await;
-        match response {
-            Ok(object) => Ok(Some(object.body.collect().await?.to_vec())),
-            // Only S3's own answer counts: a 404 from a proxy must not pass for a deleted job.
-            Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+    /// Get an object and its ETag, or `None` if it does not exist.
+    async fn find_object(&self, key: &str) -> anyhow::Result<Option<Versioned>> {
+        storage::get(&self.s3, &self.config.storage.bucket, key).await
     }
 
     /// Download audio from S3 or URL
@@ -510,19 +585,14 @@ impl Worker {
         Err(anyhow::anyhow!("No audio source available"))
     }
 
-    /// Get job metadata from S3
-    async fn get_job_metadata(&self, key: &str) -> anyhow::Result<JobMetadata> {
-        let response = self
-            .s3
-            .get_object()
-            .bucket(&self.config.storage.bucket)
-            .key(key)
-            .send()
-            .await?;
-
-        let body = response.body.collect().await?;
-        let metadata: JobMetadata = serde_json::from_slice(&body.into_bytes())?;
-        Ok(metadata)
+    /// Get job metadata from S3, with the ETag it was read with
+    async fn get_job_metadata(&self, key: &str) -> anyhow::Result<(JobMetadata, Option<String>)> {
+        let stored = self
+            .find_object(key)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the job's metadata does not exist"))?;
+        let metadata: JobMetadata = serde_json::from_slice(&stored.body)?;
+        Ok((metadata, stored.etag))
     }
 
     /// Fetch vocabulary phrases from S3

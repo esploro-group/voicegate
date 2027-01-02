@@ -79,7 +79,18 @@ retries survive a restart. If Redis loses its data, pending jobs are not tried
 again. Between two transcription jobs, a worker makes at most one retry. If a
 worker stops during a retry, or cannot store its outcome, that attempt does not
 count, and the job is due again after 15 minutes. The same applies if a retry is
-due before the worker that transcribed the job has stored its result. While
+due before the worker that transcribed the job has stored its result.
+
+Workers write the job's `metadata.json` only if it has not changed since they read
+it (`If-Match` with its ETag). If an attempt takes longer than 15 minutes and
+another worker has stored a newer outcome in the meantime, the late outcome is
+dropped and the late worker schedules nothing. The late attempt can still replace
+`transcript.redacted.json` and `nlp.json` before that; those two are not written
+conditionally yet. An S3-compatible store that answers `NotImplemented` to
+`If-Match` gets plain writes, as before, and the worker logs a warning once. A store
+that ignores the header writes without the check.
+
+While
 `VOICEGATE_REGULUS_URL` is not set in the worker, pending jobs wait. NLP results
 are created when redaction completes. The job's webhook is sent after
 transcription and does not wait for redaction.

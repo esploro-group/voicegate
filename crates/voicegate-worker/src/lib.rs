@@ -11,4 +11,5 @@ pub mod metrics;
 pub mod nlp;
 pub mod postprocess;
 pub mod redaction;
+pub mod storage;
 pub mod worker;

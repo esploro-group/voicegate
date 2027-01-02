@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use axum::{Json, Router, body::Bytes, http::Method, http::StatusCode, http::Uri, routing::any};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::IntoResponse;
+use axum::{Json, Router, body::Bytes, routing::any};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -18,6 +20,8 @@ const METADATA: &str = "/bucket/jobs/job_1/metadata.json";
 const ORIGINAL: &str = "/bucket/jobs/job_1/transcript.json";
 const REDACTED: &str = "/bucket/jobs/job_1/transcript.redacted.json";
 const NO_SUCH_KEY: &str = "<Error><Code>NoSuchKey</Code></Error>";
+const PRECONDITION_FAILED: &str = "<Error><Code>PreconditionFailed</Code></Error>";
+const NOT_IMPLEMENTED: &str = "<Error><Code>NotImplemented</Code></Error>";
 const PRIVATE: &[(&str, &str)] = &[("1234", "ACCOUNT")];
 
 struct Asr;
@@ -98,8 +102,22 @@ struct Hold {
     released: Notify,
 }
 
-async fn bucket(objects: Objects, hold: Option<Arc<Hold>>) -> S3Client {
-    let handle = async move |method: Method, uri: Uri, body: Bytes| {
+/// What the stand-in for S3 does with `If-Match` on a write
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfMatch {
+    /// Checks it, as S3 does
+    Checked,
+    /// Answers `NotImplemented`, as some S3-compatible stores do
+    Unsupported,
+}
+
+/// The ETag the stand-in sends for an object
+fn etag(body: &[u8]) -> String {
+    format!("\"{}\"", sha256(body))
+}
+
+async fn bucket(objects: Objects, hold: Option<Arc<Hold>>, if_match: IfMatch) -> S3Client {
+    let handle = async move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
         let path = uri.path().to_string();
         if let Some(hold) = &hold
             && method == Method::PUT
@@ -109,17 +127,34 @@ async fn bucket(objects: Objects, hold: Option<Arc<Hold>>) -> S3Client {
             hold.released.notified().await;
         }
         let mut objects = objects.lock().unwrap();
-        match method {
-            Method::PUT => objects.insert(path, body).unwrap_or_default(),
-            Method::DELETE => objects.remove(&path).unwrap_or_default(),
-            _ => {
-                return objects
-                    .get(&path)
-                    .cloned()
-                    .ok_or((StatusCode::NOT_FOUND, NO_SUCH_KEY));
+        let expected = headers.get(header::IF_MATCH).map(|v| v.to_str().unwrap());
+        match (method, expected) {
+            (Method::PUT, Some(_)) if if_match == IfMatch::Unsupported => {
+                (StatusCode::NOT_IMPLEMENTED, NOT_IMPLEMENTED).into_response()
             }
-        };
-        Ok(Bytes::new())
+            (Method::PUT, Some(expected)) => match objects.get(&path) {
+                None => (StatusCode::NOT_FOUND, NO_SUCH_KEY).into_response(),
+                Some(current) if etag(current) != expected => {
+                    (StatusCode::PRECONDITION_FAILED, PRECONDITION_FAILED).into_response()
+                }
+                Some(_) => {
+                    objects.insert(path, body);
+                    StatusCode::OK.into_response()
+                }
+            },
+            (Method::PUT, None) => {
+                objects.insert(path, body);
+                StatusCode::OK.into_response()
+            }
+            (Method::DELETE, _) => {
+                objects.remove(&path);
+                StatusCode::OK.into_response()
+            }
+            _ => match objects.get(&path) {
+                Some(body) => ([(header::ETAG, etag(body))], body.clone()).into_response(),
+                None => (StatusCode::NOT_FOUND, NO_SUCH_KEY).into_response(),
+            },
+        }
     };
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
@@ -171,7 +206,7 @@ fn connect(url: String) -> Option<Regulus> {
 
 async fn worker(redis_url: &str, regulus: Option<Regulus>) -> (Worker, Objects) {
     let objects = objects();
-    let s3 = bucket(objects.clone(), None).await;
+    let s3 = bucket(objects.clone(), None, IfMatch::Checked).await;
     let client = redis::Client::open(redis_url).unwrap();
     let redis = ConnectionManager::new(client).await.unwrap();
     let mut config = AppConfig::default();
@@ -179,6 +214,7 @@ async fn worker(redis_url: &str, regulus: Option<Regulus>) -> (Worker, Objects) 
     let worker = Worker {
         config,
         s3,
+        conditional_writes: AtomicBool::new(true),
         redaction_retries: RetryQueue::new(
             redis.clone(),
             &format!("test:{}", uuid::Uuid::new_v4()),
@@ -199,7 +235,7 @@ async fn worker(redis_url: &str, regulus: Option<Regulus>) -> (Worker, Objects) 
 /// Another worker with the same bucket and the same queue
 async fn another(worker: &Worker, redis_url: &str, objects: &Objects) -> Worker {
     let (mut other, _) = self::worker(redis_url, regulus(Mode::Normal).await).await;
-    other.s3 = bucket(objects.clone(), None).await;
+    other.s3 = bucket(objects.clone(), None, IfMatch::Checked).await;
     other.redaction_retries = worker.redaction_retries.clone();
     other
 }
@@ -219,9 +255,9 @@ async fn a_retry_completes_a_pending_redaction() {
     assert_eq!(metadata["redaction_attempts"], 1);
     assert!(!objects.lock().unwrap().contains_key(REDACTED));
 
-    assert_eq!(worker.redact_again("job_1").await.unwrap(), Some(2));
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Retry(2));
     worker.regulus = regulus(Mode::Normal).await;
-    assert_eq!(worker.redact_again("job_1").await.unwrap(), None);
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Done);
 
     let metadata = read(&objects, METADATA);
     let stored_sha256 = |path| sha256(&objects.lock().unwrap()[path]);
@@ -242,7 +278,7 @@ async fn a_retry_completes_a_pending_redaction() {
 
     // A completed job is left alone, even if regulus is down again.
     worker.regulus = regulus(Mode::ServerError).await;
-    assert_eq!(worker.redact_again("job_1").await.unwrap(), None);
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Done);
     assert_eq!(read(&objects, METADATA), metadata);
 }
 
@@ -259,7 +295,7 @@ async fn a_changed_original_is_not_redacted() {
         .insert(ORIGINAL.to_string(), changed.into());
 
     let mut attempts = 1;
-    while let Some(failed) = worker.redact_again("job_1").await.unwrap() {
+    while let Next::Retry(failed) = worker.redact_again("job_1").await.unwrap() {
         attempts += 1;
         assert_eq!(failed, attempts);
     }
@@ -285,7 +321,7 @@ async fn a_job_deleted_during_a_retry_stays_deleted() {
         }))
     };
     worker.regulus = connect(serve(Router::new().route("/v1/check", any(check))).await);
-    assert_eq!(worker.redact_again("job_1").await.unwrap(), None);
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Done);
     assert!(objects.lock().unwrap().is_empty());
 
     // An earlier attempt stopped before it could clean up.
@@ -293,7 +329,7 @@ async fn a_job_deleted_during_a_retry_stays_deleted() {
         .lock()
         .unwrap()
         .insert(REDACTED.to_string(), Bytes::new());
-    assert_eq!(worker.redact_again("job_1").await.unwrap(), None);
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Done);
     assert!(objects.lock().unwrap().is_empty());
 }
 
@@ -355,7 +391,7 @@ async fn retries_follow_the_queue_until_the_attempts_run_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_without_a_stored_result_stays_in_the_queue() {
     let (worker, objects) = worker(&idle_redis().await, regulus(Mode::Normal).await).await;
-    // An error leaves the job claimed. `None` would take it out of the queue.
+    // An error leaves the job claimed. `Next::Done` would take it out of the queue.
     assert!(worker.redact_again("job_1").await.is_err());
     assert!(!objects.lock().unwrap().contains_key(REDACTED));
 }
@@ -395,7 +431,7 @@ async fn a_retry_that_is_due_before_pending_is_stored_is_not_lost() {
     let (mut first, objects) = worker(&redis_url, regulus(Mode::ServerError).await).await;
     let second = another(&first, &redis_url, &objects).await;
     let hold = Arc::new(Hold::default());
-    first.s3 = bucket(objects.clone(), Some(hold.clone())).await;
+    first.s3 = bucket(objects.clone(), Some(hold.clone()), IfMatch::Checked).await;
     let first = tokio::spawn(async move { first.process_job("job_1").await });
     tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
         .await
@@ -419,4 +455,105 @@ async fn a_retry_that_is_due_before_pending_is_stored_is_not_lost() {
     assert_eq!(read(&objects, METADATA)["job"]["redaction"], "completed");
     let day = now + Duration::from_secs(24 * 3600);
     assert!(!second.retry_redaction(day).await.unwrap());
+}
+
+/// Hold `worker`'s writes of the job's metadata.
+async fn hold(worker: &mut Worker, objects: &Objects) -> Arc<Hold> {
+    let hold = Arc::new(Hold::default());
+    worker.s3 = bucket(objects.clone(), Some(hold.clone()), IfMatch::Checked).await;
+    hold
+}
+
+async fn reached(hold: &Hold) {
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("the worker stores the metadata");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_attempt_does_not_overwrite_a_newer_result() {
+    let (mut first, objects) = worker(&idle_redis().await, regulus(Mode::ServerError).await).await;
+    first.process_job("job_1").await.unwrap();
+    let second = another(&first, &idle_redis().await, &objects).await;
+
+    // The first worker's attempt fails, and it is slow to store that.
+    let hold = hold(&mut first, &objects).await;
+    let late = tokio::spawn(async move { first.redact_again("job_1").await });
+    reached(&hold).await;
+
+    // Meanwhile the second worker redacts the job.
+    assert_eq!(second.redact_again("job_1").await.unwrap(), Next::Done);
+    let completed = read(&objects, METADATA);
+    assert_eq!(completed["job"]["redaction"], "completed");
+
+    // The first worker's write comes after the second's, and is refused.
+    hold.released.notify_one();
+    assert_eq!(late.await.unwrap().unwrap(), Next::Superseded);
+    assert_eq!(read(&objects, METADATA), completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transcription_result_does_not_overwrite_a_changed_job() {
+    let (mut worker, objects) = worker(&idle_redis().await, regulus(Mode::Normal).await).await;
+    let hold = hold(&mut worker, &objects).await;
+    let job = tokio::spawn(async move { worker.process_job("job_1").await });
+    reached(&hold).await;
+
+    let mut changed = read(&objects, METADATA);
+    changed["priority"] = json!("high");
+    objects
+        .lock()
+        .unwrap()
+        .insert(METADATA.to_string(), changed.to_string().into());
+
+    hold.released.notify_one();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(read(&objects, METADATA), changed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_without_conditional_writes_is_written_as_before() {
+    let (mut worker, objects) = worker(&idle_redis().await, regulus(Mode::ServerError).await).await;
+    worker.s3 = bucket(objects.clone(), None, IfMatch::Unsupported).await;
+    worker.process_job("job_1").await.unwrap();
+    assert_eq!(read(&objects, METADATA)["job"]["redaction"], "pending");
+    assert!(!worker.conditional_writes.load(Ordering::Relaxed));
+
+    worker.regulus = regulus(Mode::Normal).await;
+    assert_eq!(worker.redact_again("job_1").await.unwrap(), Next::Done);
+    assert_eq!(read(&objects, METADATA)["job"]["redaction"], "completed");
+}
+
+/// Needs Redis: set `REDIS_URL`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_that_outlives_its_claim_schedules_nothing() {
+    let Ok(redis_url) = std::env::var("REDIS_URL") else {
+        eprintln!("skipped: REDIS_URL is not set");
+        return;
+    };
+    let (mut first, objects) = worker(&redis_url, regulus(Mode::ServerError).await).await;
+    first.process_job("job_1").await.unwrap();
+    let second = another(&first, &redis_url, &objects).await;
+    let retries = first.redaction_retries.clone();
+
+    // The first worker claims the first retry, which fails, and is slow to store that.
+    let hold = hold(&mut first, &objects).await;
+    let now = Utc::now();
+    let due = now + Duration::from_secs(31);
+    let late = tokio::spawn(async move { first.retry_redaction(due).await });
+    reached(&hold).await;
+
+    // Its claim runs out, and the second worker claims the job and redacts it.
+    let after_the_claim = due + Duration::from_secs(16 * 60);
+    assert!(second.retry_redaction(after_the_claim).await.unwrap());
+    let completed = read(&objects, METADATA);
+    assert_eq!(completed["job"]["redaction"], "completed");
+
+    // The first worker's write comes after the second's. It is refused, and the first worker
+    // does not put the job back in the queue.
+    hold.released.notify_one();
+    assert!(late.await.unwrap().unwrap());
+    assert_eq!(read(&objects, METADATA), completed);
+    let day = now + Duration::from_secs(24 * 3600);
+    assert_eq!(retries.claim(day).await.unwrap(), None);
 }
