@@ -453,16 +453,93 @@ async fn delete_job_surfaces_a_gate_refusal_body() {
         .await
         .expect_err("a refused delete is an error");
 
-    let message = error.to_string();
-    assert!(message.contains("403"), "status missing from {message}");
-    assert!(
-        message.contains("retention period has not elapsed"),
-        "reason missing from {message}"
+    assert_eq!(
+        error.to_string(),
+        r#"API error: HTTP 403 Forbidden: {"reason":"retention period has not elapsed","rule_text":"MiFID II Art 16(7)"}"#
     );
     assert!(
-        message.contains("MiFID II Art 16(7)"),
-        "rule text missing from {message}"
+        matches!(error, ClientError::Refused { ref reason, ref clause }
+            if reason == "retention period has not elapsed" && clause == "MiFID II Art 16(7)"),
+        "got {error:?}"
     );
+}
+
+#[tokio::test]
+async fn json_endpoint_surfaces_typed_gate_refusal() {
+    let stub = Stub::start(vec![Reply::json_status(
+        StatusCode::FORBIDDEN,
+        json!({"reason": "policy denied", "rule_text": "example rule"}),
+    )])
+    .await;
+    let error = stub.client().get_job("job_6").await.expect_err("refused");
+    assert!(
+        matches!(error, ClientError::Refused { ref reason, ref clause }
+            if reason == "policy denied" && clause == "example rule"),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_or_unrelated_forbidden_keeps_http_status() {
+    for body in [
+        b"".as_slice(),
+        b"not JSON",
+        br#"{"error":"forbidden"}"#,
+        br#"{"reason":"denied"}"#,
+        br#"{"rule_text":"example rule"}"#,
+        br#"{"reason":"denied","rule_text":null}"#,
+        br#"{"reason":123,"rule_text":"example rule"}"#,
+        b"{\"reason\":\"\xff\",\"rule_text\":\"example rule\"}",
+    ] {
+        let stub = Stub::start(vec![Reply {
+            status: StatusCode::FORBIDDEN,
+            content_type: Some("application/json".to_string()),
+            body: body.to_vec(),
+        }])
+        .await;
+
+        let error = stub.client().delete_job("job_6").await.expect_err("403");
+        assert!(
+            matches!(error, ClientError::Http(StatusCode::FORBIDDEN)),
+            "got {error:?} for {body:?}"
+        );
+        let error = stub.client().get_job("job_6").await.expect_err("403");
+        assert!(
+            matches!(error, ClientError::Http(StatusCode::FORBIDDEN)),
+            "got {error:?} for {body:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delete_job_maps_known_error_statuses() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_FOUND,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let stub = Stub::start(vec![Reply::json_status(
+            status,
+            json!({"message": "example"}),
+        )])
+        .await;
+        let error = stub
+            .client()
+            .delete_job("job_6")
+            .await
+            .expect_err("error status");
+        assert!(
+            match (status, &error) {
+                (StatusCode::BAD_REQUEST, ClientError::BadRequest(body))
+                | (StatusCode::NOT_FOUND, ClientError::NotFound(body)) => body.contains("example"),
+                (StatusCode::UNAUTHORIZED, ClientError::Unauthorized(_))
+                | (StatusCode::TOO_MANY_REQUESTS, ClientError::RateLimited) => true,
+                _ => false,
+            },
+            "got {error:?} for {status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -651,7 +728,7 @@ async fn rate_limited_maps_429() {
 }
 
 #[tokio::test]
-async fn an_unmapped_status_keeps_the_status_and_body() {
+async fn an_unmapped_status_is_a_typed_http_error() {
     let stub = Stub::start(vec![Reply::json_status(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({"error": "internal_error", "message": "storage unavailable"}),
@@ -664,12 +741,20 @@ async fn an_unmapped_status_keeps_the_status_and_body() {
         .await
         .expect_err("500 is an error");
 
-    let message = error.to_string();
-    assert!(message.contains("500"), "status missing from {message}");
-    assert!(
-        message.contains("storage unavailable"),
-        "body missing from {message}"
+    assert!(matches!(
+        error,
+        ClientError::Http(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
+    assert_eq!(
+        error.to_string(),
+        "API error: HTTP 500 Internal Server Error"
     );
+
+    let error = stub.client().delete_job("job_6").await.expect_err("500");
+    assert!(matches!(
+        error,
+        ClientError::Http(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
 }
 
 /// The transcript model the client hands back is the shared one.
