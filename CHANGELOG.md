@@ -50,6 +50,10 @@ versions may contain breaking changes.
 
 ### Changed
 
+- **voicegate-client** returns typed gate refusals with reason and clause, and typed
+  HTTP statuses for unmapped errors, while preserving the gate refusal message
+  shown by the CLI (#54, item 2).
+
 - **voicegate-client** streams file uploads from disk without loading the entire file
   into memory (#54).
 

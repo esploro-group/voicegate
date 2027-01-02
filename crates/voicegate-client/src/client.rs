@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::{Client, multipart};
+use reqwest::{Client, StatusCode, multipart};
 use thiserror::Error;
 use tokio_util::io::ReaderStream;
 use voicegate_common::{Account, Job, JobStatus, Transcript};
@@ -35,8 +35,28 @@ pub enum ClientError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// A structured refusal returned by a policy gate.
+    #[error("API error: HTTP 403 Forbidden: {}", refusal_body(reason, clause))]
+    Refused { reason: String, clause: String },
+
+    /// An HTTP status without a more specific error mapping.
+    #[error("API error: HTTP {0}")]
+    Http(StatusCode),
+
     #[error("API error: {0}")]
     Api(String),
+}
+
+// The server emits compact JSON with these field names. Preserve the existing
+// refusal message for CLI callers while exposing the individual fields.
+fn refusal_body(reason: &str, clause: &str) -> serde_json::Value {
+    serde_json::json!({ "reason": reason, "rule_text": clause })
+}
+
+#[derive(serde::Deserialize)]
+struct GateRefusal {
+    reason: String,
+    rule_text: String,
 }
 
 /// Options for transcription
@@ -91,15 +111,35 @@ impl VoicegateClient {
             let data = response.json::<T>().await?;
             Ok(data)
         } else {
-            let error_text = response.text().await.unwrap_or_default();
+            Err(Self::response_error(response).await)
+        }
+    }
 
-            match status.as_u16() {
-                401 => Err(ClientError::Unauthorized("Invalid API key".to_string())),
-                404 => Err(ClientError::NotFound(error_text)),
-                429 => Err(ClientError::RateLimited),
-                400 => Err(ClientError::BadRequest(error_text)),
-                _ => Err(ClientError::Api(format!("HTTP {}: {}", status, error_text))),
+    /// Classify unsuccessful responses for both JSON and empty-body endpoints.
+    async fn response_error(response: reqwest::Response) -> ClientError {
+        let status = response.status();
+        match status {
+            StatusCode::UNAUTHORIZED => ClientError::Unauthorized("Invalid API key".to_string()),
+            StatusCode::NOT_FOUND => {
+                ClientError::NotFound(response.text().await.unwrap_or_default())
             }
+            StatusCode::TOO_MANY_REQUESTS => ClientError::RateLimited,
+            StatusCode::BAD_REQUEST => {
+                ClientError::BadRequest(response.text().await.unwrap_or_default())
+            }
+            StatusCode::FORBIDDEN => {
+                let Ok(body) = response.bytes().await else {
+                    return ClientError::Http(status);
+                };
+                match serde_json::from_slice::<GateRefusal>(&body) {
+                    Ok(refusal) => ClientError::Refused {
+                        reason: refusal.reason,
+                        clause: refusal.rule_text,
+                    },
+                    Err(_) => ClientError::Http(status),
+                }
+            }
+            _ => ClientError::Http(status),
         }
     }
 
@@ -257,9 +297,7 @@ impl VoicegateClient {
         if response.status().is_success() {
             Ok(())
         } else {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            Err(ClientError::Api(format!("HTTP {}: {}", status, text)))
+            Err(Self::response_error(response).await)
         }
     }
 
