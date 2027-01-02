@@ -1,5 +1,7 @@
 //! Transcription job models
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 use uuid::Uuid;
@@ -140,10 +142,35 @@ pub struct InlineVocabulary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SerdeSerialize, SerdeDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RedactionStatus {
-    /// Redaction is on, but there is no redacted transcript yet
+    /// There is no redacted transcript yet. The worker will try again.
     Pending,
     /// The redacted transcript is stored next to the original
     Completed,
+    /// Every attempt failed. There is no redacted transcript, and no more attempts.
+    Failed,
+}
+
+/// What a completed redaction removed, and the evidence for it
+#[derive(Debug, Clone, PartialEq, Eq, SerdeSerialize, SerdeDeserialize)]
+pub struct RedactionRecord {
+    /// Number of matches by pattern name
+    pub redactions: BTreeMap<String, usize>,
+
+    /// Where regulus recorded the redaction. Absent if it recorded nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditRef>,
+
+    /// SHA-256 of the stored redacted transcript
+    pub sha256: String,
+}
+
+/// Position of an event on regulus's hash-chained audit trail
+#[derive(Debug, Clone, PartialEq, Eq, SerdeSerialize, SerdeDeserialize)]
+pub struct AuditRef {
+    pub chain_index: u64,
+    pub event_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_event_hash: Option<String>,
 }
 
 /// Transcription job (follows the Rev.ai job API shape)
@@ -194,9 +221,13 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redaction: Option<RedactionStatus>,
 
-    /// Why redaction is pending
+    /// Why the last attempt failed, if redaction is pending or failed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redaction_detail: Option<String>,
+
+    /// Set when redaction completed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction_record: Option<RedactionRecord>,
 }
 
 impl Job {
@@ -216,6 +247,7 @@ impl Job {
             failure_detail: None,
             redaction: None,
             redaction_detail: None,
+            redaction_record: None,
         }
     }
 
@@ -247,6 +279,14 @@ pub struct JobMetadata {
     /// S3 key for NLP results (if NLP was enabled)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s3_nlp_key: Option<String>,
+    /// SHA-256 of the stored original transcript. Kept off [`Job`], which the API returns:
+    /// with it, a reader of the redacted version could test guesses for short redacted
+    /// values, such as a sort code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
+    /// Failed attempts to redact the transcript
+    #[serde(default)]
+    pub redaction_attempts: u32,
 }
 
 /// Job configuration

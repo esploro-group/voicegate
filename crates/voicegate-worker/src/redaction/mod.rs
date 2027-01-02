@@ -1,24 +1,31 @@
 //! Transcript redaction (`transcript.redacted.json`)
 //!
 //! The worker sends a transcript to a [`Redactor`] in sentence-sized segments and maps the
-//! result back onto the transcript's elements. Any failure leaves the job `pending` without
-//! a redacted transcript; the original is never stored or served in its place.
+//! result back onto the transcript's elements. After a failure there is no redacted
+//! transcript, and the job is `pending` until the next attempt ([`RetryQueue`]) or, after
+//! the last one, `failed`. The original is never stored or served in its place.
 
 mod regulus;
+mod retry;
 #[cfg(test)]
-mod stub;
+pub(crate) mod stub;
 #[cfg(test)]
 mod tests;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
-use voicegate_common::{Element, ElementType, Job, RedactionStatus, Transcript};
+use sha2::{Digest, Sha256};
+use voicegate_common::{
+    AuditRef, Element, ElementType, JobMetadata, RedactionRecord, RedactionStatus, Transcript,
+};
 
 pub use regulus::{Regulus, RegulusClient};
+pub use retry::RetryQueue;
 
 /// A sentence-sized piece of one monologue
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +53,26 @@ pub enum Part {
     Redacted { pattern: String },
 }
 
+/// What a [`Redactor`] returns
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redaction {
+    /// The redacted segments, in the order and number of the request
+    pub segments: Vec<RedactedSegment>,
+    /// Number of matches by pattern name
+    pub redactions: BTreeMap<String, usize>,
+    /// Where the redactor recorded it, if it did
+    pub audit: Option<AuditRef>,
+}
+
+/// A transcript after redaction
+#[derive(Debug, Clone)]
+pub struct RedactedTranscript {
+    pub transcript: Transcript,
+    /// Number of matches by pattern name
+    pub redactions: BTreeMap<String, usize>,
+    pub audit: Option<AuditRef>,
+}
+
 /// Why a transcript could not be redacted. Messages never contain transcript text: they
 /// are shown on the job.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,6 +93,8 @@ pub enum RedactError {
     Mismatch,
     #[error("the redacted transcript could not be stored")]
     Storage,
+    #[error("the stored original is missing or has changed")]
+    OriginalChanged,
 }
 
 /// Removes personal data from transcript segments
@@ -74,63 +103,91 @@ pub trait Redactor: Sync {
     fn redact(
         &self,
         segments: &[Segment],
-    ) -> impl Future<Output = Result<Vec<RedactedSegment>, RedactError>> + Send;
+    ) -> impl Future<Output = Result<Redaction, RedactError>> + Send;
 }
 
 /// The transcript that reviewers, and anything derived for them, may use: the original when
-/// redaction is off, the redacted one when it is on, and nothing while it is pending.
+/// redaction is off, the redacted one when it is on, and nothing if that failed.
 pub async fn readable_transcript<'a>(
     s3: &S3Client,
     bucket: &str,
-    job: &mut Job,
+    metadata: &mut JobMetadata,
     original: &'a Transcript,
     redactor: Option<&impl Redactor>,
 ) -> Option<Cow<'a, Transcript>> {
     match redactor {
-        Some(redactor) => redact_job(s3, bucket, job, original, redactor)
+        Some(redactor) => redact_job(s3, bucket, metadata, original, redactor)
             .await
             .map(Cow::Owned),
         None => Some(Cow::Borrowed(original)),
     }
 }
 
-/// Redact `transcript`, store the result next to the original and record the outcome on
-/// `job`. Returns the redacted transcript only when it was stored.
+/// Redact `transcript`, store the result next to the original and record the outcome in
+/// `metadata`. Returns the redacted transcript only when it was stored.
 async fn redact_job(
     s3: &S3Client,
     bucket: &str,
-    job: &mut Job,
+    metadata: &mut JobMetadata,
     transcript: &Transcript,
     redactor: &impl Redactor,
 ) -> Option<Transcript> {
     let result = match redact_transcript(transcript, redactor).await {
-        Ok(redacted) => store(s3, bucket, &job.id, &redacted)
+        Ok(redacted) => store(s3, bucket, &metadata.job.id, &redacted.transcript)
             .await
-            .map(|()| redacted),
+            .map(|sha256| (redacted, sha256)),
         Err(e) => Err(e),
     };
     match result {
-        Ok(redacted) => {
-            job.redaction = Some(RedactionStatus::Completed);
-            job.redaction_detail = None;
-            Some(redacted)
+        Ok((redacted, sha256)) => {
+            metadata.job.redaction = Some(RedactionStatus::Completed);
+            metadata.job.redaction_detail = None;
+            metadata.job.redaction_record = Some(RedactionRecord {
+                redactions: redacted.redactions,
+                audit: redacted.audit,
+                sha256,
+            });
+            Some(redacted.transcript)
         }
         Err(e) => {
-            tracing::warn!(job_id = %job.id, error = %e, "Transcript redaction pending");
-            job.redaction = Some(RedactionStatus::Pending);
-            job.redaction_detail = Some(e.to_string());
+            record_failure(metadata, &e);
             None
         }
     }
 }
 
+/// Count a failed attempt. The job stays `pending` while there are attempts left.
+pub fn record_failure(metadata: &mut JobMetadata, error: &RedactError) {
+    metadata.redaction_attempts += 1;
+    let status = match retry::delay(metadata.redaction_attempts) {
+        Some(_) => RedactionStatus::Pending,
+        None => RedactionStatus::Failed,
+    };
+    tracing::warn!(
+        job_id = %metadata.job.id,
+        attempt = metadata.redaction_attempts,
+        ?status,
+        %error,
+        "Transcript not redacted"
+    );
+    metadata.job.redaction = Some(status);
+    metadata.job.redaction_detail = Some(error.to_string());
+}
+
+/// Hex SHA-256, as recorded for stored transcripts
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Returns the SHA-256 of the stored bytes.
 async fn store(
     s3: &S3Client,
     bucket: &str,
     job_id: &str,
     redacted: &Transcript,
-) -> Result<(), RedactError> {
+) -> Result<String, RedactError> {
     let body = serde_json::to_vec(redacted).map_err(|_| RedactError::Storage)?;
+    let sha256 = sha256(&body);
     s3.put_object()
         .bucket(bucket)
         .key(format!("jobs/{job_id}/transcript.redacted.json"))
@@ -139,7 +196,7 @@ async fn store(
         .send()
         .await
         .map_err(|_| RedactError::Storage)?;
-    Ok(())
+    Ok(sha256)
 }
 
 /// Return a copy of `transcript` in which every element that overlaps a redacted span reads
@@ -147,14 +204,22 @@ async fn store(
 pub async fn redact_transcript(
     transcript: &Transcript,
     redactor: &impl Redactor,
-) -> Result<Transcript, RedactError> {
+) -> Result<RedactedTranscript, RedactError> {
     let segments = segments(transcript);
     let mut result = transcript.clone();
     if segments.is_empty() {
-        return Ok(result);
+        return Ok(RedactedTranscript {
+            transcript: result,
+            redactions: BTreeMap::new(),
+            audit: None,
+        });
     }
 
-    let redacted = redactor.redact(&segments).await?;
+    let Redaction {
+        segments: redacted,
+        redactions,
+        audit,
+    } = redactor.redact(&segments).await?;
     if redacted.len() != segments.len() {
         return Err(RedactError::WrongLength {
             expected: segments.len(),
@@ -177,7 +242,11 @@ pub async fn redact_transcript(
             }
         }
     }
-    Ok(result)
+    Ok(RedactedTranscript {
+        transcript: result,
+        redactions,
+        audit,
+    })
 }
 
 /// Split each monologue after its sentences.

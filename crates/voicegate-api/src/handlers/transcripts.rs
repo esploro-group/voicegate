@@ -52,6 +52,10 @@ impl TranscriptVersion {
                     "Transcript redaction pending: {}",
                     job.redaction_detail.as_deref().unwrap_or("no details")
                 ))),
+                Some(RedactionStatus::Failed) => Err(VoicegateError::Conflict(format!(
+                    "Transcript redaction failed: {}",
+                    job.redaction_detail.as_deref().unwrap_or("no details")
+                ))),
                 None => Err(VoicegateError::Conflict(
                     "Transcript not redacted: redaction was off in the worker when the job ran"
                         .to_string(),

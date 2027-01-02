@@ -6,9 +6,9 @@ use std::time::Duration;
 use anyhow::ensure;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use voicegate_common::RedactionConfig;
+use voicegate_common::{AuditRef, RedactionConfig};
 
-use super::{Part, RedactError, RedactedSegment, Redactor, Segment};
+use super::{Part, RedactError, RedactedSegment, Redaction, Redactor, Segment};
 
 /// Regulus has no phase for stored records yet (esploro-group/regulus#411). Of the phases
 /// it has, this one only redacts. It is sent without a `target`, which would be a model id.
@@ -71,7 +71,7 @@ pub struct RegulusClient<'a> {
 }
 
 impl Redactor for RegulusClient<'_> {
-    async fn redact(&self, segments: &[Segment]) -> Result<Vec<RedactedSegment>, RedactError> {
+    async fn redact(&self, segments: &[Segment]) -> Result<Redaction, RedactError> {
         let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
         let mut request = self
             .regulus
@@ -88,7 +88,7 @@ impl Redactor for RegulusClient<'_> {
         let body = response.bytes().await.map_err(transport_error)?;
         serde_json::from_slice::<CheckResponse>(&body)
             .map_err(|_| RedactError::InvalidResponse)?
-            .into_segments()
+            .into_redaction()
     }
 }
 
@@ -107,11 +107,13 @@ pub(super) struct CheckResponse {
     pub texts: Vec<String>,
     /// Number of matches by pattern name, over all texts
     pub redactions: BTreeMap<String, usize>,
+    /// Absent if nothing matched, unless regulus also records what it allows
+    pub audit: Option<AuditRef>,
 }
 
 impl CheckResponse {
     /// Regulus replaces a match with `<PATTERN_n>`, where `n` numbers the distinct values.
-    pub fn into_segments(self) -> Result<Vec<RedactedSegment>, RedactError> {
+    pub fn into_redaction(self) -> Result<Redaction, RedactError> {
         if self.decision != "allow" {
             return Err(RedactError::NotAllowed);
         }
@@ -127,7 +129,11 @@ impl CheckResponse {
         if found != self.redactions {
             return Err(RedactError::InvalidResponse);
         }
-        Ok(segments)
+        Ok(Redaction {
+            segments,
+            redactions: self.redactions,
+            audit: self.audit,
+        })
     }
 
     fn parts(&self, text: &str, found: &mut BTreeMap<String, usize>) -> Vec<Part> {
