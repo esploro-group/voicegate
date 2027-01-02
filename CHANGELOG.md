@@ -54,6 +54,7 @@ versions may contain breaking changes.
 
 ### Changed
 
+- **voicegate-mcp** reads `source.version` from the API JSON response to set `redacted`, supports requesting `version: "redacted"`, formats `text` locally via `voicegate-common`, fails closed on missing or unknown versions, and surfaces HTTP `409` `ApiError` messages (#58).
 - **voicegate-client** returns typed gate refusals with reason and clause, and typed
   HTTP statuses for unmapped errors, while preserving the gate refusal message
   shown by the CLI (#54, item 2).
