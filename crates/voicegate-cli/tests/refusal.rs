@@ -38,6 +38,8 @@ fn delete_refusal_preserves_cli_stderr() {
     });
 
     let output = Command::new(env!("CARGO_BIN_EXE_voicegate"))
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
         .args([
             "--endpoint",
             &endpoint,
