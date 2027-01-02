@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use anyhow::ensure;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::{DateTime, Utc};
@@ -17,7 +18,8 @@ use crate::nlp::{NlpEngine, NlpEngineConfig, NlpProcessorConfig, TranscriptNlpPr
 use crate::postprocess::{PostProcessConfig, TranscriptPostProcessor};
 use crate::redaction::{self, RedactError, Regulus, RetryQueue};
 use voicegate_common::{
-    AppConfig, ControlPlaneClient, JobMetadata, RedactionStatus, Transcript, VocabularyMetadata,
+    AppConfig, ControlPlaneClient, JobMetadata, JobStatus, RedactionStatus, Transcript,
+    VocabularyMetadata,
 };
 
 /// Priority queues to poll (in order)
@@ -249,6 +251,9 @@ impl Worker {
         metadata.s3_transcript_key = Some(transcript_key);
 
         self.derive_readable(&mut metadata, &transcript).await?;
+        // Schedule first, so that the job has a retry even if this worker stops right after
+        // storing `pending`. If the retry is due before that, `redact_again` finds the job in
+        // progress and returns an error, which leaves it in the queue.
         if metadata.job.redaction == Some(RedactionStatus::Pending)
             && let Err(e) = self
                 .redaction_retries
@@ -376,12 +381,13 @@ impl Worker {
         if self.regulus.is_none() {
             return Ok(false);
         }
-        let Some(job_id) = self.redaction_retries.claim(now).await? else {
+        let Some(claim) = self.redaction_retries.claim(now).await? else {
             return Ok(false);
         };
-        match self.redact_again(&job_id).await {
-            Ok(Some(attempts)) => self.redaction_retries.schedule(&job_id, attempts).await?,
-            Ok(None) => self.redaction_retries.remove(&job_id).await?,
+        let job_id = &claim.job_id;
+        match self.redact_again(job_id).await {
+            Ok(Some(attempts)) => self.redaction_retries.schedule(job_id, attempts).await?,
+            Ok(None) => self.redaction_retries.remove(&claim).await?,
             // The job stays claimed and is due again when the claim runs out.
             Err(e) => tracing::error!(job_id = %job_id, error = %e, "Failed to retry redaction"),
         }
@@ -396,6 +402,10 @@ impl Worker {
             return Ok(None);
         };
         let mut metadata: JobMetadata = serde_json::from_slice(&metadata)?;
+        ensure!(
+            metadata.job.status != JobStatus::InProgress,
+            "the transcription result is not stored yet"
+        );
         if metadata.job.redaction != Some(RedactionStatus::Pending) {
             return Ok(None);
         }

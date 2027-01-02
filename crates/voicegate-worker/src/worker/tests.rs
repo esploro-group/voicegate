@@ -7,6 +7,7 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use axum::{Json, Router, body::Bytes, http::Method, http::StatusCode, http::Uri, routing::any};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use voicegate_common::{AsrProvenance, Monologue, RedactionConfig};
 
 use super::*;
@@ -68,7 +69,7 @@ fn wav() -> Vec<u8> {
     wav
 }
 
-async fn bucket() -> (S3Client, Objects) {
+fn objects() -> Objects {
     let metadata = json!({
         "job": {
             "id": "job_1", "status": "in_progress", "type": "async", "language": "en",
@@ -87,10 +88,27 @@ async fn bucket() -> (S3Client, Objects) {
         (METADATA.to_string(), metadata.to_string().into()),
         ("/bucket/jobs/job_1/audio".to_string(), wav().into()),
     ]);
-    let stored = objects.clone();
+    objects
+}
+
+/// Holds a write of the job's metadata until it is released
+#[derive(Default)]
+struct Hold {
+    reached: Notify,
+    released: Notify,
+}
+
+async fn bucket(objects: Objects, hold: Option<Arc<Hold>>) -> S3Client {
     let handle = async move |method: Method, uri: Uri, body: Bytes| {
         let path = uri.path().to_string();
-        let mut objects = stored.lock().unwrap();
+        if let Some(hold) = &hold
+            && method == Method::PUT
+            && path == METADATA
+        {
+            hold.reached.notify_one();
+            hold.released.notified().await;
+        }
+        let mut objects = objects.lock().unwrap();
         match method {
             Method::PUT => objects.insert(path, body).unwrap_or_default(),
             Method::DELETE => objects.remove(&path).unwrap_or_default(),
@@ -110,7 +128,7 @@ async fn bucket() -> (S3Client, Objects) {
         .force_path_style(true)
         .endpoint_url(serve(Router::new().route("/{*key}", any(handle))).await)
         .build();
-    (S3Client::from_conf(config), objects)
+    S3Client::from_conf(config)
 }
 
 async fn idle_redis() -> String {
@@ -152,7 +170,8 @@ fn connect(url: String) -> Option<Regulus> {
 }
 
 async fn worker(redis_url: &str, regulus: Option<Regulus>) -> (Worker, Objects) {
-    let (s3, objects) = bucket().await;
+    let objects = objects();
+    let s3 = bucket(objects.clone(), None).await;
     let client = redis::Client::open(redis_url).unwrap();
     let redis = ConnectionManager::new(client).await.unwrap();
     let mut config = AppConfig::default();
@@ -175,6 +194,14 @@ async fn worker(redis_url: &str, regulus: Option<Regulus>) -> (Worker, Objects) 
         running: AtomicBool::new(true),
     };
     (worker, objects)
+}
+
+/// Another worker with the same bucket and the same queue
+async fn another(worker: &Worker, redis_url: &str, objects: &Objects) -> Worker {
+    let (mut other, _) = self::worker(redis_url, regulus(Mode::Normal).await).await;
+    other.s3 = bucket(objects.clone(), None).await;
+    other.redaction_retries = worker.redaction_retries.clone();
+    other
 }
 
 fn read(objects: &Objects, path: &str) -> Value {
@@ -306,7 +333,7 @@ async fn retries_follow_the_queue_until_the_attempts_run_out() {
     // A claimed job is hidden from other workers until the claim runs out.
     let retries = worker.redaction_retries.clone();
     let claimed = retries.claim(in_an_hour).await.unwrap();
-    assert_eq!(claimed.as_deref(), Some("job_1"));
+    assert_eq!(claimed.unwrap().job_id, "job_1");
     assert_eq!(retries.claim(in_an_hour).await.unwrap(), None);
 
     // Without regulus, jobs stay in the queue.
@@ -323,4 +350,73 @@ async fn retries_follow_the_queue_until_the_attempts_run_out() {
         assert_eq!(job["redaction"], expected, "retry {retried}");
     }
     assert_eq!(retried, 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_a_stored_result_stays_in_the_queue() {
+    let (worker, objects) = worker(&idle_redis().await, regulus(Mode::Normal).await).await;
+    // An error leaves the job claimed. `None` would take it out of the queue.
+    assert!(worker.redact_again("job_1").await.is_err());
+    assert!(!objects.lock().unwrap().contains_key(REDACTED));
+}
+
+/// Needs Redis: set `REDIS_URL`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_removes_only_its_own_claim() {
+    let Ok(redis_url) = std::env::var("REDIS_URL") else {
+        eprintln!("skipped: REDIS_URL is not set");
+        return;
+    };
+    let (worker, _) = worker(&redis_url, None).await;
+    let retries = &worker.redaction_retries;
+    let after_hours = |hours: u64| Utc::now() + Duration::from_secs(hours * 3600);
+
+    // The first claim runs out, and another worker takes the job and schedules it again.
+    retries.schedule("job_1", 1).await.unwrap();
+    let first = retries.claim(after_hours(1)).await.unwrap().unwrap();
+    let second = retries.claim(after_hours(2)).await.unwrap().unwrap();
+    retries.remove(&first).await.unwrap();
+    assert!(retries.claim(after_hours(3)).await.unwrap().is_some());
+    retries.schedule("job_1", 2).await.unwrap();
+    retries.remove(&second).await.unwrap();
+
+    let last = retries.claim(after_hours(4)).await.unwrap().unwrap();
+    retries.remove(&last).await.unwrap();
+    assert_eq!(retries.claim(after_hours(5)).await.unwrap(), None);
+}
+
+/// Needs Redis: set `REDIS_URL`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_that_is_due_before_pending_is_stored_is_not_lost() {
+    let Ok(redis_url) = std::env::var("REDIS_URL") else {
+        eprintln!("skipped: REDIS_URL is not set");
+        return;
+    };
+    let (mut first, objects) = worker(&redis_url, regulus(Mode::ServerError).await).await;
+    let second = another(&first, &redis_url, &objects).await;
+    let hold = Arc::new(Hold::default());
+    first.s3 = bucket(objects.clone(), Some(hold.clone())).await;
+    let first = tokio::spawn(async move { first.process_job("job_1").await });
+    tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+        .await
+        .expect("the first worker stores the metadata");
+
+    // The first retry is due while the first worker is still storing `pending`, and so is the
+    // next one, after the claim has run out.
+    let now = Utc::now();
+    for seconds in [31, 1000] {
+        let due = now + Duration::from_secs(seconds);
+        assert!(second.retry_redaction(due).await.unwrap());
+        assert_eq!(read(&objects, METADATA)["job"]["status"], "in_progress");
+    }
+
+    hold.released.notify_one();
+    first.await.unwrap().unwrap();
+    assert_eq!(read(&objects, METADATA)["job"]["redaction"], "pending");
+
+    let in_an_hour = now + Duration::from_secs(3600);
+    assert!(second.retry_redaction(in_an_hour).await.unwrap());
+    assert_eq!(read(&objects, METADATA)["job"]["redaction"], "completed");
+    let day = now + Duration::from_secs(24 * 3600);
+    assert!(!second.retry_redaction(day).await.unwrap());
 }

@@ -78,10 +78,11 @@ Workers keep pending jobs in the Redis sorted set `queue:redaction:retries`, so
 retries survive a restart. If Redis loses its data, pending jobs are not tried
 again. Between two transcription jobs, a worker makes at most one retry. If a
 worker stops during a retry, or cannot store its outcome, that attempt does not
-count, and the job is due again after 15 minutes. While `VOICEGATE_REGULUS_URL` is
-not set in the worker, pending jobs wait. NLP results are created when redaction
-completes. The job's webhook is sent after transcription and does not wait for
-redaction.
+count, and the job is due again after 15 minutes. The same applies if a retry is
+due before the worker that transcribed the job has stored its result. While
+`VOICEGATE_REGULUS_URL` is not set in the worker, pending jobs wait. NLP results
+are created when redaction completes. The job's webhook is sent after
+transcription and does not wait for redaction.
 
 ## Limits
 
